@@ -2,17 +2,16 @@ import 'dart:async';
 import 'package:flutter/foundation.dart';
 import 'package:record/record.dart';
 import '../audio/vad.dart';
-import 'stt_engine.dart';
-import 'whisper_engine.dart';
-import 'qwen_asr_engine.dart';
-import 'moonshine_engine.dart';
+import 'stt_engine_worker.dart';
 
 enum SttPipelineState { idle, listening, processing }
 
 class SttPipeline {
   final AudioRecorder _recorder = AudioRecorder();
   final VoiceActivityDetector _vad = VoiceActivityDetector();
-  SttEngine? _engine;
+  SttEngineWorker? _engine;
+  Future<void>? _starting;
+  Future<void>? _stopping;
 
   StreamSubscription<Uint8List>? _subscription;
   Future<void>? _primingMicrophone;
@@ -20,21 +19,39 @@ class SttPipeline {
   List<int> _buffer = [];
   bool _initialized = false;
   bool _isProcessing = false;
-  Future<void>? _pendingTranscription;
+  bool _stopRequested = false;
   int _lastSpeechTimestamp = 0;
   bool _heardSpeechInBuffer = false;
-  bool _isAutoStopping = false;
+  bool _captureRequested = false;
+  double _peakClipping = 0;
 
   SttPipelineState _state = SttPipelineState.idle;
   SttPipelineState get state => _state;
   bool get isInitialized => _initialized;
-  int get lastPauseDurationMs {
-    if (_lastSpeechTimestamp == 0) return 0;
-    return DateTime.now().millisecondsSinceEpoch - _lastSpeechTimestamp;
+  int get lastPauseDurationMs => _lastSpeechTimestamp == 0
+      ? 0
+      : DateTime.now().millisecondsSinceEpoch - _lastSpeechTimestamp;
+
+  /// Explains a silent session when the microphone, not the user, is at fault.
+  /// Both conditions destroy speech before any engine can read it, and both
+  /// are fixed by lowering the system input volume.
+  String? get microphoneWarning {
+    if (_vad.hearsOnlyStatic) {
+      return 'Microphone hears only static, not voices. Check it is plugged in and not muted.';
+    }
+    if (_peakClipping > 0.02) {
+      return 'Microphone is clipping. Lower the input volume in Sound settings.';
+    }
+    if (_vad.noiseFloor > 0.05) {
+      return 'Microphone hears constant loud noise. Lower the input volume in Sound settings.';
+    }
+    return null;
   }
 
   void Function(SttPipelineState state)? onStateChanged;
-  void Function(String text)? onResult;
+  void Function(double level)? onAudioLevel;
+  Future<void> Function(String text)? onResult;
+  void Function()? onNoSpeech;
   void Function(Object error)? onError;
 
   Future<void> prepareMicrophone() async {
@@ -53,14 +70,23 @@ class SttPipeline {
   }
 
   Future<void> _primeMicrophone() async {
+    if (_starting != null) await _starting;
+    if (_captureRequested) return;
     final hasPermission = await _recorder.hasPermission();
     if (!hasPermission) throw StateError('Microphone permission denied');
 
-    final stream = await _recorder.startStream(const RecordConfig(
-      encoder: AudioEncoder.pcm16bits,
-      numChannels: 1,
-      sampleRate: 16000,
-    ));
+    final stream = await _recorder.startStream(
+      const RecordConfig(
+        encoder: AudioEncoder.pcm16bits,
+        numChannels: 1,
+        sampleRate: 16000,
+      ),
+    );
+    if (_captureRequested) {
+      final capture = stream.listen(_onAudioChunk);
+      _subscription = capture;
+      return;
+    }
     final subscription = stream.listen((_) {});
     await Future<void>.delayed(const Duration(milliseconds: 80));
     await subscription.cancel();
@@ -69,21 +95,8 @@ class SttPipeline {
   }
 
   Future<void> init(String modelPath) async {
-    if (_initialized) {
-      await unloadModel();
-    }
-
-    // Choose engine based on model path
-    final normalizedPath = modelPath.toLowerCase();
-    if (normalizedPath.contains('moonshine')) {
-      _engine = MoonshineEngine();
-    } else if (normalizedPath.contains('qwen3-asr') || normalizedPath.contains('qwen_asr')) {
-      _engine = QwenAsrEngine();
-    } else {
-      _engine = WhisperEngine();
-    }
-
-    await _engine!.init(modelPath);
+    if (_initialized) await unloadModel();
+    _engine = await SttEngineWorker.start(modelPath);
     _initialized = true;
   }
 
@@ -101,38 +114,71 @@ class SttPipeline {
   }
 
   Future<void> start() async {
-    if (!_initialized) return;
-    if (_isProcessing) return;
+    final stopping = _stopping;
+    if (stopping != null) await stopping;
+    if (!_initialized || _isProcessing || _starting != null) return;
+
+    _captureRequested = true;
+    _stopRequested = false;
     _setState(SttPipelineState.listening);
     _buffer = [];
     _vad.reset();
     _isProcessing = false;
     _heardSpeechInBuffer = false;
+    _lastSpeechTimestamp = 0;
+    _peakClipping = 0;
 
+    final priming = _primingMicrophone;
+    if (priming != null) await priming;
+    if (!_captureRequested || _subscription != null) return;
+
+    final starting = _openRecorder();
+    _starting = starting;
+    try {
+      await starting;
+    } finally {
+      if (identical(_starting, starting)) _starting = null;
+    }
+  }
+
+  Future<void> _openRecorder() async {
     try {
       final hasPermission = await _recorder.hasPermission();
       if (!hasPermission) throw StateError('Microphone permission denied');
-      final stream = await _recorder.startStream(const RecordConfig(
-        encoder: AudioEncoder.pcm16bits,
-        numChannels: 1,
-        sampleRate: 16000,
-      ));
+      if (!_captureRequested || _stopRequested) return;
+      final stream = await _recorder.startStream(
+        const RecordConfig(
+          encoder: AudioEncoder.pcm16bits,
+          numChannels: 1,
+          sampleRate: 16000,
+        ),
+      );
+      if (!_captureRequested || _stopRequested) {
+        await _recorder.stop();
+        return;
+      }
       _subscription = stream.listen(
         _onAudioChunk,
         onError: (Object error) {
           _subscription = null;
+          _captureRequested = false;
+          _stopRequested = true;
           _setState(SttPipelineState.idle);
           onError?.call(error);
         },
       );
-    } catch (e) {
+    } catch (error) {
+      _captureRequested = false;
+      _stopRequested = true;
       _setState(SttPipelineState.idle);
-      onError?.call(e);
+      onError?.call(error);
     }
   }
 
   void _onAudioChunk(Uint8List chunk) {
     _vad.processChunk(chunk);
+    if (_vad.clippedRatio > _peakClipping) _peakClipping = _vad.clippedRatio;
+    onAudioLevel?.call(_vad.speechLevel);
 
     final samples = _convertToInt16(chunk);
     _buffer.addAll(samples);
@@ -142,82 +188,78 @@ class SttPipeline {
       _heardSpeechInBuffer = true;
     }
 
-    // Never ask Whisper to interpret an open microphone that has contained
-    // only silence. It can return labels such as [BLANK_AUDIO] for silence.
+    // Keep the rolling pre-speech buffer bounded while waiting for the first word.
     if (!_heardSpeechInBuffer) {
       if (_buffer.length > 16000) _buffer.clear();
       return;
     }
-
-    if (!_vad.isSpeaking && !_isProcessing && _buffer.length > 16000) {
-      _pendingTranscription = _stopAfterSpeechPause();
-    }
-  }
-
-  Future<void> _stopAfterSpeechPause() async {
-    if (_isAutoStopping) return;
-    _isAutoStopping = true;
-    try {
-      await _subscription?.cancel();
-      _subscription = null;
-      await _recorder.stop();
-      await _flushBuffer();
-    } finally {
-      _buffer = [];
-      _heardSpeechInBuffer = false;
-      _pendingTranscription = null;
-      _setState(SttPipelineState.idle);
-      _isAutoStopping = false;
-    }
   }
 
   Future<void> _flushBuffer() async {
-    if (_buffer.isEmpty || !_heardSpeechInBuffer || _isProcessing || _engine == null) {
+    if (_buffer.isEmpty ||
+        !_heardSpeechInBuffer ||
+        _isProcessing ||
+        _engine == null) {
       return;
     }
-    _isProcessing = true;
-    _setState(SttPipelineState.processing);
-
     final samples = List<int>.from(_buffer);
     _buffer.clear();
     _vad.reset();
     _heardSpeechInBuffer = false;
+    _isProcessing = true;
+    _setState(SttPipelineState.processing);
 
     try {
-      final text = cleanTranscriptionForDictation(await _engine!.transcribe(samples));
+      final text = cleanTranscriptionForDictation(
+        await _engine!.transcribe(samples),
+      );
       if (text != null) {
-        onResult?.call(text);
+        await onResult?.call(text);
       }
     } catch (e) {
       onError?.call(e);
     } finally {
       _isProcessing = false;
-      _setState(SttPipelineState.listening);
     }
   }
 
-  Future<void> stop() async {
-    if (_isAutoStopping) {
-      await _pendingTranscription;
-      return;
-    }
-    // Stop incoming audio before beginning transcription. This releases the
-    // Windows microphone immediately when the user releases the hotkey.
-    await _subscription?.cancel();
-    _subscription = null;
-    await _recorder.stop();
+  Future<void> stop() {
+    final existing = _stopping;
+    if (existing != null) return existing;
+    _captureRequested = false;
+    _stopRequested = true;
+    final stopping = _stopCapture();
+    _stopping = stopping;
+    return stopping.whenComplete(() {
+      if (identical(_stopping, stopping)) _stopping = null;
+    });
+  }
 
-    if (_buffer.isNotEmpty && _heardSpeechInBuffer && !_isProcessing) {
-      await _flushBuffer();
+  Future<void> _stopCapture() async {
+    try {
+      final starting = _starting;
+      if (starting != null) await starting;
+      final priming = _primingMicrophone;
+      if (priming != null) await priming;
+
+      await _subscription?.cancel();
+      _subscription = null;
+      await _recorder.stop();
+
+      final heardSpeech = _heardSpeechInBuffer;
+      if (_buffer.isNotEmpty && heardSpeech && !_isProcessing) {
+        await _flushBuffer();
+      } else if (!heardSpeech) {
+        onNoSpeech?.call();
+      }
+    } finally {
+      _buffer = [];
+      _heardSpeechInBuffer = false;
+      _isProcessing = false;
+      _captureRequested = false;
+      _stopRequested = false;
+      _setState(SttPipelineState.idle);
     }
-    if (_pendingTranscription != null) {
-      await _pendingTranscription;
-    }
-    _buffer = [];
-    _heardSpeechInBuffer = false;
-    _isProcessing = false;
-    _pendingTranscription = null;
-    _setState(SttPipelineState.idle);
   }
 
   Future<void> dispose() async {
@@ -243,8 +285,7 @@ class SttPipeline {
     // Whisper can emit caption-like labels for silence. The old check handled
     // one label but missed the repeated form, for example
     // "[BLANK_AUDIO].[BLANK_AUDIO]", which then leaked into the app.
-    if (RegExp(r'^(?:\s*\[[^\]]+\]\s*[.,!?;:…-]?\s*)+$')
-        .hasMatch(trimmed)) {
+    if (RegExp(r'^(?:\s*\[[^\]]+\]\s*[.,!?;:…-]?\s*)+$').hasMatch(trimmed)) {
       return null;
     }
 
@@ -255,8 +296,9 @@ class SttPipeline {
     // Small Whisper models can repeat punctuation while guessing at silence,
     // room noise, or music. The marks can be separated by spaces, which is why
     // a simple "..." matcher was not enough.
-    final hasRepeatedPunctuation =
-        RegExp(r'[.!?…](?:\s*[.!?…]){1,}').hasMatch(trimmed);
+    final hasRepeatedPunctuation = RegExp(
+      r'[.!?…](?:\s*[.!?…]){1,}',
+    ).hasMatch(trimmed);
     final withoutLongPunctuation = trimmed
         .replaceAll(RegExp(r'[.!?…](?:\s*[.!?…]){1,}'), ' ')
         .replaceAll(RegExp(r'(?<=\s)[.!?…](?=\s|$)'), ' ')
@@ -267,24 +309,28 @@ class SttPipeline {
       return null;
     }
 
-    final punctuationCount =
-        RegExp(r'[.,!?;:…-]').allMatches(withoutLongPunctuation).length;
-    final letterCount =
-        RegExp(r'[A-Za-z0-9]').allMatches(withoutLongPunctuation).length;
-    final wordCount = RegExp(r"\b[A-Za-z0-9']+\b")
-        .allMatches(withoutLongPunctuation)
-        .length;
+    final punctuationCount = RegExp(
+      r'[.,!?;:…-]',
+    ).allMatches(withoutLongPunctuation).length;
+    final letterCount = RegExp(
+      r'[A-Za-z0-9]',
+    ).allMatches(withoutLongPunctuation).length;
+    final wordCount = RegExp(
+      r"\b[A-Za-z0-9']+\b",
+    ).allMatches(withoutLongPunctuation).length;
 
     // Whisper often hallucinates a single vague word followed by many dots
     // when the input is silence, room noise, or a clipped utterance.
-    if ((punctuationCount * 3 > letterCount || hasRepeatedPunctuation) && wordCount < 2) {
+    if ((punctuationCount * 3 > letterCount || hasRepeatedPunctuation) &&
+        wordCount < 2) {
       return null;
     }
 
     // Non-speech labels and music captions are not useful dictation.
-    if (RegExp(r'^\(?\s*(?:music|applause|laughter|silence|noise)\s*\)?$',
-            caseSensitive: false)
-        .hasMatch(withoutLongPunctuation)) {
+    if (RegExp(
+      r'^\(?\s*(?:music|applause|laughter|silence|noise)\s*\)?$',
+      caseSensitive: false,
+    ).hasMatch(withoutLongPunctuation)) {
       return null;
     }
 

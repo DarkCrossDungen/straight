@@ -11,8 +11,13 @@ import 'package:window_manager/window_manager.dart';
 
 Future<void> runDesktopBubble(int port) async {
   await windowManager.ensureInitialized();
-  const options = WindowOptions(
-    size: Size(58, 24),
+  // The window is a transparent canvas a little larger than the biggest chip,
+  // so the pill can grow and shrink smoothly inside it.
+  final initialSize = Platform.isLinux
+      ? _BubbleChrome.linuxCanvasSize
+      : _BubbleChrome.windowSize;
+  final options = WindowOptions(
+    size: initialSize,
     backgroundColor: Colors.transparent,
     skipTaskbar: true,
     titleBarStyle: TitleBarStyle.hidden,
@@ -21,29 +26,76 @@ Future<void> runDesktopBubble(int port) async {
   unawaited(
     windowManager.waitUntilReadyToShow(options, () async {
       await windowManager.setAlwaysOnTop(true);
-      await windowManager.setResizable(false);
       await windowManager.setPreventClose(true);
-      await _placeAtBottomCenter(const Size(58, 24));
-      await windowManager.setOpacity(0.58);
+      // Geometry hints read the GdkWindow, which only exists once the window is
+      // realized, so the chip shows first and is pinned right after.
       await windowManager.show();
+      await _lockSize(initialSize);
+      await _placeAtBottomCenter(initialSize);
     }),
   );
   runApp(_DesktopBubbleApp(port: port));
 }
 
+/// On Linux the native window *is* the chip. A compositor that negotiates the
+/// size would stretch an 18px pill back to Flutter's 720p default, so min and
+/// max are pinned to the same value. The pins must follow every resize or they
+/// would clamp the transcript card shut.
+Future<void> _lockSize(Size size) async {
+  await windowManager.setMinimumSize(size);
+  await windowManager.setMaximumSize(size);
+  await windowManager.setSize(size);
+}
+
 Future<void> _placeAtBottomCenter(Size size) async {
-  final display = await screenRetriever.getPrimaryDisplay();
-  final origin = display.visiblePosition ?? Offset.zero;
-  final visibleSize = display.visibleSize ?? display.size;
+  final bounds = await _visibleBounds();
   await windowManager.setPosition(
     Offset(
-      origin.dx + (visibleSize.width - size.width) / 2,
-      origin.dy + visibleSize.height - size.height - 16,
+      bounds.left + (bounds.width - size.width) / 2,
+      bounds.bottom - size.height - _BubbleChrome.edgeGap,
     ),
   );
 }
 
-enum _BubblePhase { idle, listening, processing, copy }
+Future<Rect> _visibleBounds() async {
+  final display = await screenRetriever.getPrimaryDisplay();
+  final origin = display.visiblePosition ?? Offset.zero;
+  final size = display.visibleSize ?? display.size;
+  return origin & size;
+}
+
+enum _BubblePhase { idle, listening, processing, copyFallback, notice }
+
+class _BubbleChrome {
+  // The native host stays at the largest visual size from startup. Windows
+  // transparent popup windows can clip Flutter content when resized between a
+  // small pill and a transcript card during dictation.
+  static const windowSize = Size(420, 148);
+  static const idleVisualSize = Size(44, 8);
+  static const listeningVisualSize = Size(72, 30);
+  static const processingVisualSize = Size(52, 9);
+  static const edgeGap = 16.0;
+
+  // At rest the chip is a slim glass capsule; after 5 idle seconds it thins to
+  // a hairline. Listening bulges to a solid black pill with a live waveform.
+  static const linuxCanvasSize = Size(120, 48);
+  static const linuxIdleSize = Size(46, 14);
+  static const linuxShrunkSize = Size(44, 14);
+  static const linuxListeningSize = Size(108, 40);
+  static const linuxProcessingSize = Size(76, 28);
+  static const linuxCopySize = Size(340, 130);
+  static const linuxNoticeSize = Size(340, 70);
+
+  static const idleOpacity = 0.55;
+  static const shrunkOpacity = 0.40;
+  static const activeOpacity = 0.94;
+  static const morph = Duration(milliseconds: 250);
+
+  static const surface = Color(0xFF1C1C1E);
+  static const activeSurface = Color(0xFF0A0A0A);
+  static const copySurface = Color(0xFF16161A);
+  static const accent = Color(0xFFFF6C4C);
+}
 
 class _DesktopBubbleApp extends StatelessWidget {
   const _DesktopBubbleApp({required this.port});
@@ -54,6 +106,10 @@ class _DesktopBubbleApp extends StatelessWidget {
   Widget build(BuildContext context) {
     return MaterialApp(
       debugShowCheckedModeBanner: false,
+      theme: ThemeData(
+        colorScheme: ColorScheme.fromSeed(seedColor: _BubbleChrome.accent),
+        useMaterial3: true,
+      ),
       home: _DesktopBubble(port: port),
     );
   }
@@ -69,25 +125,33 @@ class _DesktopBubble extends StatefulWidget {
 }
 
 class _DesktopBubbleState extends State<_DesktopBubble>
-    with SingleTickerProviderStateMixin {
+    with TickerProviderStateMixin {
   late final AnimationController _motion;
   late final AnimationController _copyCountdown;
   _BubblePhase _phase = _BubblePhase.idle;
   String? _copyText;
+  String? _noticeText;
+  Timer? _noticeTimer;
   Socket? _socket;
-  bool _hovering = false;
+  double _speechLevel = 0;
+  bool _copyConfirmed = false;
+  bool _copyCollapsing = false;
+  bool _shrunk = false;
+  Timer? _shrinkTimer;
 
   @override
   void initState() {
     super.initState();
     _motion = AnimationController(
       vsync: this,
-      duration: const Duration(milliseconds: 1450),
+      duration: const Duration(milliseconds: 1180),
     )..repeat();
     _copyCountdown =
-        AnimationController(vsync: this, duration: const Duration(seconds: 6))
+        AnimationController(vsync: this, duration: const Duration(seconds: 8))
           ..addStatusListener((status) {
-            if (status == AnimationStatus.completed) unawaited(_showIdle());
+            if (status == AnimationStatus.completed) {
+              unawaited(_dismissCopy());
+            }
           });
     unawaited(_registerCommands());
   }
@@ -96,6 +160,8 @@ class _DesktopBubbleState extends State<_DesktopBubble>
   void dispose() {
     _motion.dispose();
     _copyCountdown.dispose();
+    _noticeTimer?.cancel();
+    _shrinkTimer?.cancel();
     _socket?.destroy();
     super.dispose();
   }
@@ -110,142 +176,225 @@ class _DesktopBubbleState extends State<_DesktopBubble>
         .cast<List<int>>()
         .transform(utf8.decoder)
         .transform(const LineSplitter())
-        .listen((line) {
-          final data = jsonDecode(line) as Map<String, dynamic>;
-          switch (data['method'] as String?) {
-            case 'state':
-              final value = data['value'] as String? ?? 'idle';
-              unawaited(
+        .listen(
+          (line) {
+            final data = jsonDecode(line) as Map<String, dynamic>;
+            switch (data['method'] as String?) {
+              case 'state':
+                final value = data['value'] as String? ?? 'idle';
                 _setPhase(switch (value) {
                   'listening' => _BubblePhase.listening,
                   'processing' => _BubblePhase.processing,
                   _ => _BubblePhase.idle,
-                }),
-              );
-            case 'copy':
-              final text = data['text'] as String?;
-              if (text != null && text.trim().isNotEmpty) {
-                unawaited(_showCopy(text));
-              }
-            case 'hide':
-              unawaited(windowManager.hide());
-            case 'show':
-              unawaited(_showIdle());
-            case 'position':
-              final x = (data['x'] as num?)?.toDouble();
-              final y = (data['y'] as num?)?.toDouble();
-              if (x != null && y != null) {
-                unawaited(windowManager.setPosition(Offset(x, y)));
-              }
-          }
-        });
+                });
+              case 'copy':
+                final text = data['text'] as String?;
+                if (text != null && text.trim().isNotEmpty) _showCopy(text);
+              case 'notice':
+                final text = data['text'] as String?;
+                if (text != null && text.trim().isNotEmpty) _showNotice(text);
+              case 'level':
+                final value = (data['value'] as num?)?.toDouble();
+                if (value != null && mounted &&
+                    _phase == _BubblePhase.listening) {
+                  _cancelShrink();
+                  setState(() => _speechLevel = value.clamp(0, 1).toDouble());
+                }
+              case 'hide':
+                unawaited(windowManager.hide());
+              case 'show':
+                _showIdle();
+            }
+          },
+          onDone: _quit,
+          onError: (Object _) => _quit(),
+        );
     _sendToMain('bubble_ready');
+  }
+
+  /// The main process owns this window. If its control socket closes, the
+  /// bubble is an orphan and would keep covering the desktop.
+  void _quit() {
+    unawaited(windowManager.hide());
+    exit(0);
   }
 
   void _sendToMain(String method, [Map<String, dynamic>? arguments]) {
     _socket?.write('${jsonEncode({'method': method, ...?arguments})}\n');
   }
 
-  Future<void> _setPhase(_BubblePhase phase) async {
+  void _setPhase(_BubblePhase phase) {
     if (!mounted) return;
+    _cancelShrink();
+    final wasCopyFallback = _phase == _BubblePhase.copyFallback;
     _copyCountdown.stop();
+    _noticeTimer?.cancel();
     setState(() {
       _phase = phase;
       _copyText = null;
+      _noticeText = null;
+      _copyConfirmed = false;
+      _copyCollapsing = false;
+      if (phase != _BubblePhase.listening) _speechLevel = 0;
     });
-    await _applyFrame();
+    unawaited(_resizeForPhase());
+    if (phase == _BubblePhase.idle) {
+      // Wispr Flow auto-shrinks the bubble after 5 seconds of inactivity so
+      // it stays out of the way when no dictation is happening.
+      _shrinkTimer = Timer(const Duration(seconds: 5), () {
+        if (mounted && _phase == _BubblePhase.idle) {
+          setState(() => _shrunk = true);
+          unawaited(_resizeForPhase());
+        }
+      });
+    }
+    if (wasCopyFallback && phase != _BubblePhase.copyFallback) {
+      unawaited(_placeAtBottomCenter(_windowSize));
+      unawaited(windowManager.setOpacity(1));
+    } else if (phase != _BubblePhase.copyFallback) {
+      unawaited(_keepAboveOtherWindows());
+    }
   }
 
-  Future<void> _showCopy(String text) async {
+  void _cancelShrink() {
+    _shrinkTimer?.cancel();
+    _shrinkTimer = null;
+    if (_shrunk) {
+      setState(() => _shrunk = false);
+    }
+  }
+
+  Size get _visualSize => Platform.isLinux
+      ? switch (_phase) {
+          _BubblePhase.idle =>
+            _shrunk
+                ? _BubbleChrome.linuxShrunkSize
+                : _BubbleChrome.linuxIdleSize,
+          _BubblePhase.listening => _BubbleChrome.linuxListeningSize,
+          _BubblePhase.processing => _BubbleChrome.linuxProcessingSize,
+          _BubblePhase.copyFallback => _BubbleChrome.linuxCopySize,
+          _BubblePhase.notice => _BubbleChrome.linuxNoticeSize,
+        }
+      : switch (_phase) {
+          _BubblePhase.idle => _BubbleChrome.idleVisualSize,
+          _BubblePhase.listening => _BubbleChrome.listeningVisualSize,
+          _BubblePhase.processing => _BubbleChrome.processingVisualSize,
+          _BubblePhase.copyFallback => _BubbleChrome.windowSize,
+          _BubblePhase.notice => _BubbleChrome.windowSize,
+        };
+
+  /// Compact phases share one fixed canvas so the chip can morph inside it
+  /// without the window jumping; only the cards need a bigger window.
+  Size get _windowSize => switch (_phase) {
+    _BubblePhase.copyFallback => _BubbleChrome.linuxCopySize,
+    _BubblePhase.notice => _BubbleChrome.linuxNoticeSize,
+    _ => _BubbleChrome.linuxCanvasSize,
+  };
+
+  Size? _appliedWindowSize;
+
+  Future<void> _resizeForPhase() async {
+    if (!Platform.isLinux) return;
+    final size = _windowSize;
+    if (size == _appliedWindowSize) return;
+    _appliedWindowSize = size;
+    await _lockSize(size);
+    await _placeAtBottomCenter(size);
+  }
+
+  double get _chipOpacity => switch (_phase) {
+    _BubblePhase.idle =>
+      _shrunk ? _BubbleChrome.shrunkOpacity : _BubbleChrome.idleOpacity,
+    _ => _BubbleChrome.activeOpacity,
+  };
+
+  void _showCopy(String text) {
     if (!mounted) return;
     setState(() {
-      _phase = _BubblePhase.copy;
+      _phase = _BubblePhase.copyFallback;
       _copyText = text;
+      _copyConfirmed = false;
+      _copyCollapsing = false;
     });
-    await _applyFrame();
+    unawaited(_resizeForPhase());
+    unawaited(windowManager.setOpacity(1));
+    unawaited(_keepAboveOtherWindows());
     _copyCountdown.forward(from: 0);
   }
 
-  Future<void> _showIdle() => _setPhase(_BubblePhase.idle);
+  void _showIdle() => _setPhase(_BubblePhase.idle);
 
-  Future<void> _applyFrame() async {
-    final size = switch (_phase) {
-      _BubblePhase.idle => const Size(58, 24),
-      _BubblePhase.listening => const Size(58, 24),
-      _BubblePhase.processing => const Size(58, 24),
-      _BubblePhase.copy => const Size(304, 118),
-    };
-    final oldSize = await windowManager.getSize();
-    final oldPosition = await windowManager.getPosition();
-    await windowManager.setSize(size);
-    await windowManager.setPosition(
-      Offset(
-        oldPosition.dx + (oldSize.width - size.width) / 2,
-        oldPosition.dy + oldSize.height - size.height,
-      ),
-    );
-    await _applyOpacity();
+  /// Failures used to be written to a status field no widget ever read, so a
+  /// dead microphone looked exactly like a dead shortcut.
+  void _showNotice(String text) {
+    if (!mounted) return;
+    _noticeTimer?.cancel();
+    setState(() {
+      _phase = _BubblePhase.notice;
+      _noticeText = text;
+    });
+    unawaited(_resizeForPhase());
+    unawaited(windowManager.setOpacity(1));
+    unawaited(_keepAboveOtherWindows());
+    _noticeTimer = Timer(const Duration(seconds: 7), () {
+      if (mounted && _phase == _BubblePhase.notice) _showIdle();
+    });
+  }
+
+  Future<void> _keepAboveOtherWindows() async {
+    await windowManager.setAlwaysOnTop(true);
+    // Re-showing would raise and focus the chip on some desktops, taking the
+    // caret away from the app being dictated into.
+    if (Platform.isLinux) return;
     await windowManager.show();
   }
 
   Future<void> _toggleDictation() async {
-    if (_phase != _BubblePhase.processing && _phase != _BubblePhase.copy) {
+    if (_phase != _BubblePhase.copyFallback) {
       _sendToMain('toggle_dictation');
     }
   }
 
   Future<void> _openSettings() async => _sendToMain('show_settings');
 
-  Future<void> _rememberPosition() async {
-    final position = await windowManager.getPosition();
-    _sendToMain('bubble_moved', {'x': position.dx, 'y': position.dy});
-  }
-
-  Future<void> _applyOpacity() => windowManager.setOpacity(switch (_phase) {
-    _BubblePhase.idle => _hovering ? 0.86 : 0.58,
-    _BubblePhase.listening => 0.98,
-    _BubblePhase.processing => 0.88,
-    _BubblePhase.copy => 0.98,
-  });
-
   Future<void> _copyAndDismiss() async {
     final text = _copyText;
-    if (text == null) return;
+    if (text == null || _copyCollapsing) return;
     await Clipboard.setData(ClipboardData(text: text));
-    await _showIdle();
+    if (!mounted) return;
+    setState(() => _copyConfirmed = true);
+    await Future<void>.delayed(const Duration(milliseconds: 420));
+    await _dismissCopy();
+  }
+
+  Future<void> _dismissCopy() async {
+    if (!mounted || _phase != _BubblePhase.copyFallback || _copyCollapsing) {
+      return;
+    }
+    _copyCountdown.stop();
+    setState(() => _copyCollapsing = true);
+    await Future<void>.delayed(const Duration(milliseconds: 320));
+    if (mounted && _phase == _BubblePhase.copyFallback) _showIdle();
   }
 
   @override
   Widget build(BuildContext context) {
     return Scaffold(
       backgroundColor: Colors.transparent,
-      body: MouseRegion(
-        onEnter: (_) {
-          _hovering = true;
-          unawaited(_applyOpacity());
-        },
-        onExit: (_) {
-          _hovering = false;
-          unawaited(_applyOpacity());
-        },
+      body: Align(
+        alignment: Alignment.bottomCenter,
         child: GestureDetector(
+          behavior: HitTestBehavior.translucent,
           onTap: _toggleDictation,
           onSecondaryTap: _openSettings,
-          onPanStart: (_) => unawaited(windowManager.startDragging()),
-          onPanEnd: (_) => unawaited(_rememberPosition()),
-          child: DecoratedBox(
-            decoration: BoxDecoration(
-              color: const Color(0xFF050505),
-              borderRadius: BorderRadius.circular(
-                _phase == _BubblePhase.copy ? 14 : 999,
-              ),
-              border: Border.all(color: Colors.white.withValues(alpha: 0.10)),
-            ),
-            child: switch (_phase) {
+          child: AnimatedBuilder(
+            animation: _motion,
+            builder: (context, _) => switch (_phase) {
               _BubblePhase.idle => _idle(),
               _BubblePhase.listening => _listening(),
               _BubblePhase.processing => _processing(),
-              _BubblePhase.copy => _copyCard(),
+              _BubblePhase.copyFallback => _copyCard(),
+              _BubblePhase.notice => _noticeCard(),
             },
           ),
         ),
@@ -253,145 +402,276 @@ class _DesktopBubbleState extends State<_DesktopBubble>
     );
   }
 
-  Widget _idle() {
-    return Center(
-      child: SizedBox(
-        width: 26,
-        height: 9,
-        child: AnimatedBuilder(
-          animation: _motion,
-          builder: (context, _) => CustomPaint(
-            painter: WaveformPainter(
-              amplitudes: _amplitudes(11, 0.16),
-              color: Colors.white,
-            ),
-          ),
+  Widget _noticeCard() {
+    final size = Platform.isLinux ? _visualSize : const Size(400, 62);
+    return Container(
+      width: size.width,
+      height: size.height,
+      alignment: Alignment.center,
+      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
+      decoration: BoxDecoration(
+        color: _BubbleChrome.copySurface,
+        borderRadius: BorderRadius.circular(16),
+      ),
+      child: Text(
+        _noticeText ?? '',
+        textAlign: TextAlign.center,
+        maxLines: 3,
+        overflow: TextOverflow.ellipsis,
+        style: const TextStyle(
+          color: Color(0xFFE3E3E3),
+          fontSize: 12.5,
+          height: 1.25,
+          fontWeight: FontWeight.w500,
         ),
       ),
     );
   }
 
-  Widget _listening() {
-    return Center(
-      child: AnimatedBuilder(
-        animation: _motion,
-        builder: (context, _) => SizedBox(
-          width: 40,
-          height: 13,
-          child: CustomPaint(
-            painter: WaveformPainter(
-              amplitudes: _amplitudes(17, 0.72),
-              color: Colors.white,
+  Widget _pill({
+    required Size size,
+    Widget child = const SizedBox.shrink(),
+    Color surface = _BubbleChrome.surface,
+    bool glass = false,
+  }) {
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 4),
+      child: AnimatedOpacity(
+        opacity: _chipOpacity,
+        duration: _BubbleChrome.morph,
+        curve: Curves.easeOut,
+        child: AnimatedContainer(
+          duration: _BubbleChrome.morph,
+          curve: Curves.easeOutCubic,
+          width: size.width,
+          height: size.height,
+          alignment: Alignment.center,
+          decoration: BoxDecoration(
+            color: surface,
+            borderRadius: BorderRadius.circular(size.height / 2),
+            // A hairline rim keeps the resting capsule legible on dark and
+            // light wallpapers alike without adding visual weight.
+            border: Border.all(
+              color: Colors.white.withValues(alpha: glass ? 0.28 : 0.10),
+              width: 1,
             ),
+            boxShadow: [
+              BoxShadow(
+                color: Colors.black.withValues(alpha: 0.25),
+                blurRadius: 6,
+                offset: const Offset(0, 2),
+              ),
+            ],
           ),
+          child: child,
         ),
+      ),
+    );
+  }
+
+  Widget _idle() => _pill(size: _visualSize, glass: true);
+
+  Widget _listening() {
+    return _pill(
+      size: _visualSize,
+      surface: _BubbleChrome.activeSurface,
+      child: _wave(
+        width: Platform.isLinux ? 80 : 50,
+        height: Platform.isLinux ? 24 : 13,
+        count: Platform.isLinux ? 17 : 13,
+        range: 0.78,
+        speechLevel: _speechLevel,
+        mode: _WaveMode.speech,
       ),
     );
   }
 
   Widget _processing() {
-    return Center(
-      child: AnimatedBuilder(
-        animation: _motion,
-        builder: (context, _) => SizedBox(
-          width: 42,
-          height: 8,
-          child: CustomPaint(
-            painter: WaveformPainter(
-              amplitudes: _amplitudes(13, 0.10),
-              color: Colors.white70,
-            ),
-          ),
+    return _pill(
+      size: _visualSize,
+      child: _wave(
+        width: Platform.isLinux ? 56 : 31,
+        height: Platform.isLinux ? 8 : 5,
+        count: 9,
+        range: 0.04,
+        opacity: 0.72,
+        mode: _WaveMode.processing,
+      ),
+    );
+  }
+
+  Widget _wave({
+    required double width,
+    required double height,
+    required int count,
+    required double range,
+    required _WaveMode mode,
+    double opacity = 1,
+    double speechLevel = 0,
+  }) {
+    return SizedBox(
+      width: width,
+      height: height,
+      child: CustomPaint(
+        painter: WaveformPainter(
+          amplitudes: _amplitudes(count, range, mode, speechLevel),
+          color: Colors.white.withValues(alpha: opacity),
         ),
       ),
     );
   }
 
   Widget _copyCard() {
-    return Padding(
-      padding: const EdgeInsets.fromLTRB(14, 10, 10, 10),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Row(
-            children: [
-              const Icon(
-                Icons.graphic_eq_rounded,
-                color: Colors.white70,
-                size: 15,
+    return AnimatedScale(
+      scale: _copyCollapsing ? 0.11 : 1,
+      alignment: Alignment.bottomCenter,
+      duration: const Duration(milliseconds: 320),
+      curve: Curves.easeInOutCubic,
+      child: AnimatedOpacity(
+        opacity: _copyCollapsing ? 0.18 : 1,
+        duration: const Duration(milliseconds: 250),
+        curve: Curves.easeOut,
+        child: Container(
+          width: _visualSize.width,
+          height: _visualSize.height,
+          decoration: BoxDecoration(
+            color: _BubbleChrome.copySurface,
+            borderRadius: BorderRadius.circular(24),
+            boxShadow: [
+              BoxShadow(
+                color: Colors.black.withValues(alpha: 0.28),
+                blurRadius: 22,
+                offset: const Offset(0, 8),
               ),
-              const SizedBox(width: 8),
-              const Expanded(
+            ],
+          ),
+          padding: EdgeInsets.fromLTRB(18, 13, 18, Platform.isLinux ? 13 : 18),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Row(
+                children: [
+                  const Icon(
+                    Icons.graphic_eq_rounded,
+                    color: Colors.white70,
+                    size: 16,
+                  ),
+                  const SizedBox(width: 9),
+                  const Expanded(
+                    child: Text(
+                      'Select a text box first, then dictate',
+                      style: TextStyle(
+                        color: Colors.white70,
+                        fontSize: 12,
+                        fontWeight: FontWeight.w500,
+                      ),
+                    ),
+                  ),
+                  SizedBox(
+                    width: 28,
+                    height: 28,
+                    child: IconButton(
+                      icon: const Icon(
+                        Icons.close_rounded,
+                        color: Colors.white,
+                        size: 16,
+                      ),
+                      style: IconButton.styleFrom(
+                        backgroundColor: Colors.white.withValues(alpha: 0.10),
+                        padding: EdgeInsets.zero,
+                      ),
+                      onPressed: _dismissCopy,
+                    ),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 14),
+              Expanded(
                 child: Text(
-                  'Copy transcription',
-                  style: TextStyle(color: Colors.white70, fontSize: 11),
+                  _copyText ?? '',
+                  maxLines: 3,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(
+                    color: Color(0xFFE3E3E3),
+                    fontSize: 15,
+                    height: 1.28,
+                    fontWeight: FontWeight.w400,
+                  ),
                 ),
               ),
-              AnimatedBuilder(
-                animation: _copyCountdown,
-                builder: (context, _) => SizedBox(
-                  width: 22,
-                  height: 22,
-                  child: Stack(
-                    alignment: Alignment.center,
-                    children: [
-                      CircularProgressIndicator(
-                        value: 1 - _copyCountdown.value,
-                        color: Colors.white54,
-                        backgroundColor: Colors.white12,
-                        strokeWidth: 2,
+              Align(
+                alignment: Alignment.bottomRight,
+                child: TextButton.icon(
+                  onPressed: _copyAndDismiss,
+                  style: TextButton.styleFrom(
+                    foregroundColor: Colors.white,
+                    backgroundColor: const Color(0xFF949494),
+                    minimumSize: const Size(64, 33),
+                    padding: const EdgeInsets.symmetric(horizontal: 12),
+                    shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(8),
+                    ),
+                  ),
+                  icon: AnimatedSwitcher(
+                    duration: const Duration(milliseconds: 160),
+                    child: Icon(
+                      _copyConfirmed ? Icons.check_rounded : Icons.copy_rounded,
+                      key: ValueKey(_copyConfirmed),
+                      size: 15,
+                    ),
+                  ),
+                  label: AnimatedSwitcher(
+                    duration: const Duration(milliseconds: 160),
+                    child: Text(
+                      _copyConfirmed ? 'Copied' : 'Copy',
+                      key: ValueKey(_copyConfirmed),
+                      style: const TextStyle(
+                        fontSize: 14,
+                        fontWeight: FontWeight.w600,
                       ),
-                      IconButton(
-                        icon: const Icon(
-                          Icons.close_rounded,
-                          color: Colors.white,
-                          size: 13,
-                        ),
-                        padding: EdgeInsets.zero,
-                        onPressed: _showIdle,
-                      ),
-                    ],
+                    ),
                   ),
                 ),
               ),
             ],
           ),
-          const SizedBox(height: 8),
-          Expanded(
-            child: Text(
-              _copyText ?? '',
-              maxLines: 2,
-              overflow: TextOverflow.ellipsis,
-              style: const TextStyle(
-                color: Colors.white,
-                fontSize: 13,
-                height: 1.25,
-              ),
-            ),
-          ),
-          Align(
-            alignment: Alignment.bottomRight,
-            child: TextButton.icon(
-              onPressed: _copyAndDismiss,
-              style: TextButton.styleFrom(
-                foregroundColor: const Color(0xFF11110F),
-                backgroundColor: Colors.white,
-                minimumSize: const Size(0, 28),
-                padding: const EdgeInsets.symmetric(horizontal: 10),
-              ),
-              icon: const Icon(Icons.copy_rounded, size: 13),
-              label: const Text('Copy', style: TextStyle(fontSize: 11)),
-            ),
-          ),
-        ],
+        ),
       ),
     );
   }
 
-  List<double> _amplitudes(int count, double range) => List<double>.generate(
-    count,
-    (index) =>
-        0.18 +
-        math.sin(_motion.value * math.pi * 2 + index * 0.62).abs() * range,
-  );
+  /// Voice level, eased so the bars breathe with the speaker instead of
+  /// snapping on every jump in input volume.
+  double _level = 0;
+
+  List<double> _amplitudes(
+    int count,
+    double range,
+    _WaveMode mode,
+    double speechLevel,
+  ) {
+    final wanted = mode == _WaveMode.speech ? speechLevel : 0;
+    // Fast on the way up, slow on the way down: bars that collapse the instant a
+    // word ends read as a glitch rather than as somebody speaking.
+    _level += (wanted - _level) * (wanted > _level ? 0.42 : 0.14);
+    final t = _motion.value * math.pi * 2;
+    final voice = 0.16 + _level * 1.2;
+    return List<double>.generate(count, (index) {
+      // Mirrored about the centre bar, the way a level meter actually sits.
+      final mirrored = math.min(index, count - 1 - index);
+      final centerBias = 1 - mirrored / count;
+      final drift = math.sin(t * 1.3 + mirrored * 0.55) * 0.5 + 0.5;
+      return switch (mode) {
+        _WaveMode.idle => 0.16 + drift * range,
+        _WaveMode.speech =>
+          // Flat at rest; bars only rise when the VAD reports speech level.
+          _level <= 0.02
+              ? 0.0
+              : voice * (0.32 + centerBias * 0.68) * (0.5 + drift * 0.5),
+        _WaveMode.processing => 0.16 + drift * range + centerBias * 0.05,
+      };
+    });
+  }
 }
+
+enum _WaveMode { idle, speech, processing }

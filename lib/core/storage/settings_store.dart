@@ -1,27 +1,36 @@
+import 'dart:io';
+
 import 'storage_service.dart';
 
 class SettingsStore {
-  static const defaultSttModel = 'whisper-small';
+  static final defaultSttModel = Platform.isLinux
+      ? 'moonshine-small-streaming-en'
+      : 'whisper-base';
   static const defaultLlmModel = 'none';
-  static const _whisperSmallMigrationKey = 'migratedToWhisperSmallDefault';
   static const _pushToTalkMigrationKey = 'migratedToPushToTalkDefault';
 
-  static const _defaultHotkey = {
+  // GNOME leaves Alt+Space free and Wayland cannot deliver a key release, so
+  // the Linux port defaults to the press-again-to-stop combination.
+  static final _defaultHotkey = Platform.isLinux
+      ? const {'alt': true, 'ctrl': false, 'shift': false, 'key': 'Space'}
+      : const {'alt': false, 'ctrl': true, 'shift': false, 'key': 'Space'};
+
+  static const _oldReservedDefaultHotkey = {
     'alt': true,
     'ctrl': true,
     'shift': false,
     'key': 'Space',
   };
 
-  static const _oldReservedDefaultHotkey = {
-    'alt': true,
-    'ctrl': false,
-    'shift': false,
-    'key': 'Space',
-  };
-
   static String getThemeMode() =>
       StorageService.settings.get('theme', defaultValue: 'light') as String;
+
+  static bool getSetupCompleted() =>
+      StorageService.settings.get('setupCompleted', defaultValue: false)
+          as bool;
+
+  static Future<void> setSetupCompleted(bool value) async =>
+      StorageService.settings.put('setupCompleted', value);
 
   static Future<void> setThemeMode(String value) async =>
       StorageService.settings.put('theme', value);
@@ -51,24 +60,6 @@ class SettingsStore {
   static Future<void> setSttModel(String value) async =>
       StorageService.settings.put('sttModel', value);
 
-  static Future<void> migrateDefaultSttModelToWhisperSmall() async {
-    final migrated =
-        StorageService.settings.get(
-              _whisperSmallMigrationKey,
-              defaultValue: false,
-            )
-            as bool;
-    if (migrated) return;
-
-    final current =
-        StorageService.settings.get('sttModel', defaultValue: 'whisper-base')
-            as String;
-    if (current == 'whisper-base') {
-      await StorageService.settings.put('sttModel', defaultSttModel);
-    }
-    await StorageService.settings.put(_whisperSmallMigrationKey, true);
-  }
-
   static Future<void> migrateDefaultBehaviorToPushToTalk() async {
     final migrated =
         StorageService.settings.get(
@@ -86,6 +77,20 @@ class SettingsStore {
     await StorageService.settings.put(_pushToTalkMigrationKey, true);
   }
 
+  static Future<void> migrateSttModelForPlatform() async {
+    final current = getSttModel();
+    if (Platform.isLinux) {
+      if (current != 'moonshine-small-streaming-en') {
+        await StorageService.settings.put(
+          'sttModel',
+          'moonshine-small-streaming-en',
+        );
+      }
+    } else if (current == 'moonshine-small-streaming-en') {
+      await StorageService.settings.put('sttModel', defaultSttModel);
+    }
+  }
+
   static String getLlmModel() =>
       StorageService.settings.get('llmModel', defaultValue: defaultLlmModel)
           as String;
@@ -93,8 +98,13 @@ class SettingsStore {
   static Future<void> setLlmModel(String value) async =>
       StorageService.settings.put('llmModel', value);
 
+  // Linux has no in-app hotkey, so the shortcut is a desktop entry that needs
+  // an instance already listening. Autostart keeps the first press instant.
   static bool getStartOnBoot() =>
-      StorageService.settings.get('startOnBoot', defaultValue: false) as bool;
+      StorageService.settings.get(
+        'startOnBoot',
+        defaultValue: Platform.isLinux,
+      ) as bool;
 
   static Future<void> setStartOnBoot(bool value) async =>
       StorageService.settings.put('startOnBoot', value);
@@ -119,4 +129,14 @@ class SettingsStore {
 
   static Future<void> setPushToTalk(bool value) async =>
       StorageService.settings.put('pushToTalk', value);
+
+  static bool getAutomaticProfileSwitching() =>
+      StorageService.settings.get(
+            'automaticProfileSwitching',
+            defaultValue: true,
+          )
+          as bool;
+
+  static Future<void> setAutomaticProfileSwitching(bool value) async =>
+      StorageService.settings.put('automaticProfileSwitching', value);
 }

@@ -2,14 +2,21 @@ import 'dart:async';
 import 'package:flutter/foundation.dart';
 import 'package:path_provider/path_provider.dart';
 import 'dart:io';
+import 'app_navigation.dart';
 import 'hotkey/hotkey_service.dart';
 import 'stt/stt_pipeline.dart';
 import 'injection/text_injector.dart';
+import 'injection/typing_access.dart';
 import 'pipeline/dictation_pipeline.dart';
+import 'pipeline/python_text_organizer.dart';
 import 'llm/qwen_engine.dart';
 import 'storage/history_store.dart';
 import 'storage/settings_store.dart';
 import 'storage/dictionary_store.dart';
+import 'storage/work_profile_store.dart';
+import '../shared/widgets/typing_prompt_dialog.dart';
+import 'windows/active_app_service.dart';
+import 'windows/media_control_service.dart';
 
 enum DictationState { idle, listening, processing }
 
@@ -18,7 +25,10 @@ class StraightCoordinator extends ChangeNotifier {
   final SttPipeline sttPipeline = SttPipeline();
   final TextInjector textInjector = TextInjector();
   final DictationPipeline dictationPipeline = DictationPipeline();
+  final PythonTextOrganizer _pythonTextOrganizer = PythonTextOrganizer();
   final QwenEngine _qwenEngine = QwenEngine();
+  final ActiveAppService _activeAppService = ActiveAppService();
+  final MediaControlService _mediaControlService = MediaControlService();
 
   DictationState _state = DictationState.idle;
   DictationState get state => _state;
@@ -31,25 +41,41 @@ class StraightCoordinator extends ChangeNotifier {
   bool _cleanupModelReady = false;
   String? _copyFallbackText;
   String? get copyFallbackText => _copyFallbackText;
+  String? _notice;
   Completer<String?>? _pronunciationCapture;
   bool get isCapturingPronunciation => _pronunciationCapture != null;
   bool _discardNextTranscription = false;
   bool _hotkeyRegistered = true;
-  static const _shortTapThreshold = Duration(milliseconds: 180);
-  static const _doubleTapWindow = Duration(milliseconds: 260);
   DateTime? _hotkeyPressedAt;
-  Timer? _pendingTapRelease;
   Timer? _hotkeyReleaseWatcher;
-  bool _latchedDictation = false;
+  bool _toggleQueuedDuringProcessing = false;
+  bool _mediaWasPaused = false;
+  bool _startInFlight = false;
+  bool _stopInFlight = false;
+  bool _modelLoadStarted = false;
+  String? _lastActiveApp;
+  String? get lastActiveApp => _lastActiveApp;
+  double _speechLevel = 0;
+  double get speechLevel => _speechLevel;
 
   void _setState(DictationState s) {
     _state = s;
+    if (s != DictationState.listening) _speechLevel = 0;
     notifyListeners();
   }
 
-  void _setStatus(String message) {
+  void _setStatus(String message, {bool alert = false}) {
     _statusMessage = message;
+    if (alert) _notice = message;
     notifyListeners();
+  }
+
+  /// One-shot problem report for the bubble. Routine status stays out of it so
+  /// the chip does not nag after every successful dictation.
+  String? takeNotice() {
+    final message = _notice;
+    _notice = null;
+    return message;
   }
 
   String? takeCopyFallbackText() {
@@ -59,8 +85,8 @@ class StraightCoordinator extends ChangeNotifier {
   }
 
   Future<void> init() async {
-    await SettingsStore.migrateDefaultSttModelToWhisperSmall();
     await SettingsStore.migrateDefaultBehaviorToPushToTalk();
+    await SettingsStore.migrateSttModelForPlatform();
     unawaited(sttPipeline.prepareMicrophone());
 
     hotkeyService.init(
@@ -68,11 +94,16 @@ class StraightCoordinator extends ChangeNotifier {
       onKeyDown: _onKeyDown,
       onKeyUp: _onKeyUp,
     );
-    _hotkeyRegistered = await hotkeyService.reloadFromSettings();
+    // On Linux the desktop owns the key and notifies us over the control port,
+    // so grabbing a shortcut inside the app would only ever fail.
+    _hotkeyRegistered =
+        Platform.isLinux || await hotkeyService.reloadFromSettings();
     if (!_hotkeyRegistered) {
-      _setStatus('Hotkey unavailable. Choose another shortcut in Settings.');
+      _setStatus(
+        'Hotkey unavailable. Choose another shortcut in Settings.',
+        alert: true,
+      );
     }
-
     sttPipeline.onStateChanged = (s) {
       switch (s) {
         case SttPipelineState.listening:
@@ -82,12 +113,27 @@ class StraightCoordinator extends ChangeNotifier {
           _setState(DictationState.processing);
           break;
         case SttPipelineState.idle:
-          _setState(DictationState.idle);
+          if (_state != DictationState.processing) {
+            _setState(DictationState.idle);
+            unawaited(_resumeMediaIfNeeded());
+          }
           break;
       }
     };
 
-    sttPipeline.onResult = _onTranscription;
+    sttPipeline.onResult = (text) async => _onTranscription(text);
+    sttPipeline.onNoSpeech = () {
+      _setStatus(
+        sttPipeline.microphoneWarning ??
+            'No speech detected. Check the microphone and try again.',
+        alert: true,
+      );
+    };
+    sttPipeline.onAudioLevel = (level) {
+      if (_state != DictationState.listening) return;
+      _speechLevel = level;
+      notifyListeners();
+    };
     sttPipeline.onError = (e) {
       debugPrint('STT error: $e');
       final message = e.toString();
@@ -95,8 +141,10 @@ class StraightCoordinator extends ChangeNotifier {
         message.contains('Microphone permission denied')
             ? 'Microphone permission denied'
             : 'Speech engine error',
+        alert: true,
       );
       _setState(DictationState.idle);
+      unawaited(_resumeMediaIfNeeded());
       _finishPronunciationCapture(null);
     };
 
@@ -106,72 +154,36 @@ class StraightCoordinator extends ChangeNotifier {
   }
 
   void _onKeyDown() {
-    if (!SettingsStore.getPushToTalk()) return;
-
-    if (_latchedDictation) {
-      // A latched session is stopped by one more press, not a key release.
-      if (_state == DictationState.listening) {
-        _latchedDictation = false;
-        unawaited(_stopDictation());
-      }
-      return;
-    }
-
-    if (_pendingTapRelease?.isActive == true &&
-        _state == DictationState.listening) {
-      _pendingTapRelease?.cancel();
-      _pendingTapRelease = null;
-      _latchedDictation = true;
-      _setStatus('Toggle dictation on. Press the hotkey once to stop.');
-      return;
-    }
-
+    if (!Platform.isWindows || !SettingsStore.getPushToTalk()) return;
+    if (_hotkeyPressedAt != null) return;
     _hotkeyPressedAt = DateTime.now();
-    _watchForHotkeyRelease();
+    _hotkeyReleaseWatcher = Timer.periodic(const Duration(milliseconds: 8), (
+      _,
+    ) {
+      if (!hotkeyService.isCurrentHotkeyHeld()) _handleHotkeyRelease();
+    });
     if (_state == DictationState.idle) {
       unawaited(_startDictation());
+    } else if (_state == DictationState.processing) {
+      _toggleQueuedDuringProcessing = true;
     }
   }
 
   void _onKeyUp() {
-    _handleHotkeyRelease();
-  }
-
-  void _watchForHotkeyRelease() {
-    _hotkeyReleaseWatcher?.cancel();
-    _hotkeyReleaseWatcher = Timer.periodic(const Duration(milliseconds: 8), (_) {
-      if (!hotkeyService.isCurrentHotkeyHeld()) {
-        _handleHotkeyRelease();
-      }
-    });
+    if (Platform.isWindows) _handleHotkeyRelease();
   }
 
   void _handleHotkeyRelease() {
     _hotkeyReleaseWatcher?.cancel();
     _hotkeyReleaseWatcher = null;
-    if (!SettingsStore.getPushToTalk() || _latchedDictation) return;
-    if (_state != DictationState.listening) return;
-
-    final pressedAt = _hotkeyPressedAt;
+    if (!SettingsStore.getPushToTalk()) return;
     _hotkeyPressedAt = null;
-    final heldFor = pressedAt == null
-        ? Duration.zero
-        : DateTime.now().difference(pressedAt);
-
-    if (heldFor > _shortTapThreshold) {
+    if (_state == DictationState.listening &&
+        (_startInFlight || sttPipeline.state == SttPipelineState.listening)) {
       unawaited(_stopDictation());
-      return;
+    } else if (_state == DictationState.processing) {
+      _toggleQueuedDuringProcessing = false;
     }
-
-    // A very quick tap waits only long enough to tell whether a second tap is
-    // coming. Normal spoken push-to-talk releases without this delay.
-    _pendingTapRelease?.cancel();
-    _pendingTapRelease = Timer(_doubleTapWindow, () {
-      _pendingTapRelease = null;
-      if (!_latchedDictation && _state == DictationState.listening) {
-        unawaited(_stopDictation());
-      }
-    });
   }
 
   Future<void> refreshDictionary() async {
@@ -199,15 +211,18 @@ class StraightCoordinator extends ChangeNotifier {
   void toggleDictation() {
     switch (_state) {
       case DictationState.idle:
-        _startDictation();
+        unawaited(_startDictation());
         break;
       case DictationState.listening:
-        _stopDictation();
+        unawaited(_stopDictation());
         break;
       case DictationState.processing:
+        _toggleQueuedDuringProcessing = !_toggleQueuedDuringProcessing;
         break;
     }
   }
+
+  Future<bool> reloadHotkey() => hotkeyService.reloadFromSettings();
 
   /// Captures one short hotkey dictation for a dictionary entry. The result is
   /// deliberately not inserted or added to normal history.
@@ -215,7 +230,7 @@ class StraightCoordinator extends ChangeNotifier {
     final existing = _pronunciationCapture;
     if (existing != null) return existing.future;
     if (!sttPipeline.isInitialized) {
-      _setStatus('Speech model missing');
+      _setStatus('Speech model missing', alert: true);
       return Future<String?>.value(null);
     }
 
@@ -227,7 +242,8 @@ class StraightCoordinator extends ChangeNotifier {
 
   void cancelPronunciationCapture() {
     if (_pronunciationCapture != null &&
-        (_state == DictationState.listening || _state == DictationState.processing)) {
+        (_state == DictationState.listening ||
+            _state == DictationState.processing)) {
       _discardNextTranscription = true;
     }
     _finishPronunciationCapture(null);
@@ -242,24 +258,95 @@ class StraightCoordinator extends ChangeNotifier {
 
   Future<void> _startDictation() async {
     if (!sttPipeline.isInitialized) {
-      _setStatus('Speech model missing');
+      // The speech model is still loading (bootstrap runs after the first
+      // frame). Don't dead-end the press: kick off the load and tell the user
+      // to try again in a moment instead of showing a permanent error.
+      if (!_modelLoadStarted) {
+        _modelLoadStarted = true;
+        unawaited(refreshSpeechModel());
+      }
+      _setStatus('Loading speech model — press again in a moment');
       _setState(DictationState.idle);
       return;
     }
+    // A second press arriving mid-start must not open two recorders on the same
+    // device; the state guard above is the only thing standing between them.
+    if (_startInFlight) return;
+    _startInFlight = true;
+    // The bubble must answer the press immediately so the hotkey feels live.
     _setStatus('Listening for speech...');
     _setState(DictationState.listening);
-    await sttPipeline.start();
+    try {
+      // The microphone opens before anything that could block on D-Bus, so
+      // speech is captured from the first frame the bubble is visible.
+      final recorderStart = sttPipeline.start();
+      unawaited(
+        recorderStart.catchError((Object error) {
+          debugPrint('Recorder start failed: $error');
+          _setStatus('Microphone did not start — try again', alert: true);
+          _setState(DictationState.idle);
+          unawaited(_resumeMediaIfNeeded());
+        }),
+      );
+      unawaited(_ensureTypingAccess());
+      textInjector.captureFocus();
+      _mediaWasPaused = await _mediaControlService.pauseIfPlaying();
+      if (_state == DictationState.listening) {
+        await recorderStart;
+      } else {
+        await _resumeMediaIfNeeded();
+      }
+    } finally {
+      _startInFlight = false;
+    }
+  }
+
+  /// The accessibility switch that lets Straight type can be turned off after
+  /// setup (or by a system update). Check it before each dictation and offer
+  /// to put it back rather than silently falling back to the clipboard.
+  Future<void> _ensureTypingAccess() async {
+    if (!Platform.isLinux) return;
+    final enabled = await TypingAccess.isEnabled();
+    if (enabled != false) return;
+    final context = appNavigatorKey.currentContext;
+    if (context == null) return;
+    final restored = await requestTypingAccess(context);
+    if (restored) {
+      _setStatus('Typing is on again');
+    } else {
+      _setStatus('Typing is off — words will be copied to the clipboard');
+    }
   }
 
   Future<void> _stopDictation() async {
-    _hotkeyReleaseWatcher?.cancel();
-    _hotkeyReleaseWatcher = null;
-    await sttPipeline.stop();
-    _setStatus('Ready to dictate');
-    _setState(DictationState.idle);
+    if (_stopInFlight) return;
+    _stopInFlight = true;
+    try {
+      await sttPipeline.stop();
+      _setState(DictationState.idle);
+    } catch (error) {
+      // A recorder that dies mid-session still ends the session: leaving the
+      // bubble listening is the failure the user sees as a stuck pill.
+      debugPrint('Stop failed: $error');
+      _setStatus('Dictation stopped', alert: true);
+      _setState(DictationState.idle);
+    } finally {
+      _stopInFlight = false;
+      await _resumeMediaIfNeeded();
+      if (_toggleQueuedDuringProcessing) {
+        _toggleQueuedDuringProcessing = false;
+        unawaited(_startDictation());
+      }
+    }
   }
 
-  void _onTranscription(String rawText) async {
+  Future<void> _resumeMediaIfNeeded() async {
+    if (!_mediaWasPaused) return;
+    _mediaWasPaused = false;
+    await _mediaControlService.resumeIfPausedByStraight();
+  }
+
+  Future<void> _onTranscription(String rawText) async {
     if (_pronunciationCapture != null) {
       _finishPronunciationCapture(rawText);
       _setStatus('Pronunciation captured');
@@ -275,29 +362,51 @@ class StraightCoordinator extends ChangeNotifier {
     }
 
     _setState(DictationState.processing);
+    try {
+      // The app executable is only used to select a locally stored vocabulary
+      // profile. Straight never reads window contents or monitors typing.
+      final activeApp = _activeAppService.foregroundExecutable();
+      if (activeApp != null && activeApp.toLowerCase() != 'straight.exe') {
+        _lastActiveApp = activeApp;
+      }
+      final profile = SettingsStore.getAutomaticProfileSwitching()
+          ? WorkProfileStore.findForExecutable(_lastActiveApp)
+          : null;
+      dictationPipeline.setDictionary(
+        DictionaryStore.getForProfile(profile?['id']?.toString()),
+      );
 
-    final pauseDuration = sttPipeline.lastPauseDurationMs;
-    final result = _cleanupModelReady
-        ? await dictationPipeline.processWithLlm(
-            rawText,
-            pauseDurationMs: pauseDuration,
-          )
-        : dictationPipeline.process(rawText, pauseDurationMs: pauseDuration);
+      final pauseDuration = sttPipeline.lastPauseDurationMs;
+      final cleaned = _cleanupModelReady
+          ? await dictationPipeline.processWithLlm(
+              rawText,
+              pauseDurationMs: pauseDuration,
+            )
+          : dictationPipeline.process(rawText, pauseDurationMs: pauseDuration);
+      final organizedText = await _pythonTextOrganizer.organize(cleaned.text);
 
-    final inserted = textInjector.inject(result.text);
-    if (!inserted && result.text.trim().isNotEmpty) {
-      _copyFallbackText = result.text;
+      final inserted = await textInjector.inject(organizedText);
+      if (!inserted && organizedText.trim().isNotEmpty) {
+        _copyFallbackText = organizedText;
+      }
+
+      await HistoryStore.addEntry({
+        'text': rawText,
+        'appliedText': organizedText,
+        'timestamp': DateTime.now().millisecondsSinceEpoch,
+        'app': _lastActiveApp ?? '',
+        'profileId': profile?['id'] ?? '',
+      });
+
+      _setStatus(
+        inserted ? 'Text inserted' : 'Could not type — copied to clipboard',
+      );
+    } catch (error) {
+      debugPrint('Dictation processing failed: $error');
+      _setStatus('Dictation failed — try again', alert: true);
+    } finally {
+      _setState(DictationState.idle);
     }
-
-    await HistoryStore.addEntry({
-      'text': rawText,
-      'appliedText': result.text,
-      'timestamp': DateTime.now().millisecondsSinceEpoch,
-      'app': '',
-    });
-
-    _setStatus(inserted ? 'Text inserted' : 'Copy transcription');
-    _setState(DictationState.idle);
   }
 
   String _devWhisperPath(String modelId) {
@@ -398,12 +507,13 @@ class StraightCoordinator extends ChangeNotifier {
     _setStatus('Loading speech model...');
 
     final modelPath = await _resolveSpeechModelPath(_selectedSttModel);
-    final modelExists = _selectedSttModel == 'qwen3-asr-0.6b' ||
+    final modelExists =
+        _selectedSttModel == 'qwen3-asr-0.6b' ||
             _selectedSttModel == 'moonshine-small-streaming-en'
         ? await Directory(modelPath).exists()
         : await File(modelPath).exists();
     if (!modelExists) {
-      _setStatus('Speech model missing: $_selectedSttModel');
+      _setStatus('Speech model missing: $_selectedSttModel', alert: true);
       return;
     }
 
@@ -418,10 +528,13 @@ class StraightCoordinator extends ChangeNotifier {
         _hotkeyRegistered
             ? 'Ready to dictate'
             : 'Hotkey unavailable. Choose another shortcut in Settings.',
+        alert: !_hotkeyRegistered,
       );
     } catch (e) {
-      _setStatus('Could not load speech model');
+      _setStatus('Could not load speech model', alert: true);
       debugPrint('Model load error: $e');
+    } finally {
+      _modelLoadStarted = false;
     }
   }
 
@@ -491,8 +604,8 @@ class StraightCoordinator extends ChangeNotifier {
 
   @override
   void dispose() {
-    _pendingTapRelease?.cancel();
     _hotkeyReleaseWatcher?.cancel();
+    unawaited(_resumeMediaIfNeeded());
     _finishPronunciationCapture(null);
     hotkeyService.dispose();
     unawaited(sttPipeline.dispose());
