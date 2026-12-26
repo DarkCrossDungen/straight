@@ -70,29 +70,24 @@ set_target_properties(${BINARY_NAME}
 )
 
 
-# Generated plugin build rules, which manage building the plugins and adding
-# them to the application.
+# Generated plugin build rules, which manage building the application and its plugins.
 include(flutter/generated_plugins.cmake)
 
-# Bundle the speech engine and the default Moonshine model so a release build
-# is self-contained: the loader and the coordinator find native/prebuilt/ and
-# models/ next to the executable, with no dev tree needed.
-install(DIRECTORY "${PROJECT_SOURCE_DIR}/../native/prebuilt/"
-  DESTINATION "${CMAKE_INSTALL_PREFIX}/native/prebuilt"
-  COMPONENT Runtime
-  FILES_MATCHING REGEX "\\.so")
-install(DIRECTORY "${PROJECT_SOURCE_DIR}/../models/moonshine/"
-  DESTINATION "${CMAKE_INSTALL_PREFIX}/models/moonshine"
-  COMPONENT Runtime)
-
-
 # === Installation ===
-# By default, "installing" just makes a relocatable bundle in the build
-# directory.
+# By default, "installing" just makes a relocatable bundle in the build directory.
 set(BUILD_BUNDLE_DIR "${PROJECT_BINARY_DIR}/bundle")
 if(CMAKE_INSTALL_PREFIX_INITIALIZED_TO_DEFAULT)
   set(CMAKE_INSTALL_PREFIX "${BUILD_BUNDLE_DIR}" CACHE PATH "..." FORCE)
 endif()
+
+# Bundle the default speech engine and model so the release stays self-contained.
+install(DIRECTORY "${PROJECT_SOURCE_DIR}/../native/prebuilt/"
+  DESTINATION "${CMAKE_INSTALL_PREFIX}/native/prebuilt"
+  COMPONENT Runtime
+  FILES_MATCHING REGEX "\\.so")
+install(DIRECTORY "${PROJECT_SOURCE_DIR}/../models/moonshine/small-streaming-en/"
+  DESTINATION "${CMAKE_INSTALL_PREFIX}/models/moonshine/small-streaming-en"
+  COMPONENT Runtime)
 
 # Start with a clean build bundle directory every time.
 install(CODE "

@@ -1,10 +1,15 @@
+import 'dart:async';
+import 'dart:io';
 import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
 import 'package:hotkey_manager/hotkey_manager.dart';
+import 'package:window_manager/window_manager.dart';
 import 'package:straight/core/app_context.dart';
 import 'package:straight/core/coordinator.dart';
+import 'package:straight/core/hotkey/hotkey_service.dart';
 import 'package:straight/core/storage/dictionary_store.dart';
+import 'package:straight/core/storage/settings_store.dart';
 import 'package:straight/core/storage/history_store.dart';
 import 'package:straight/features/bubble/waveform_painter.dart';
 import 'package:straight/features/dictionary/add_word_dialog.dart';
@@ -25,7 +30,9 @@ enum _WorkspaceSection { dictation, settings, dictionary, history }
 class _BubbleOverlayState extends State<BubbleOverlay>
     with TickerProviderStateMixin {
   late final AnimationController _motion;
+  late final _CaptionListener _captionListener;
   bool _railExpanded = false;
+  bool _maximized = false;
   _WorkspaceSection _section = _WorkspaceSection.dictation;
   List<Map> _recent = const [];
 
@@ -36,14 +43,26 @@ class _BubbleOverlayState extends State<BubbleOverlay>
       vsync: this,
       duration: const Duration(seconds: 9),
     )..repeat();
+    _captionListener = _CaptionListener((maximized) {
+      if (mounted) setState(() => _maximized = maximized);
+    });
+    windowManager.addListener(_captionListener);
+    unawaited(
+      windowManager.isMaximized().then((maximized) {
+        if (mounted) setState(() => _maximized = maximized);
+      }),
+    );
     _recent = HistoryStore.getAll(limit: 10);
     coordinator.addListener(_syncState);
+    HotkeyService().addListener(_syncState);
     _syncState();
   }
 
   @override
   void dispose() {
+    windowManager.removeListener(_captionListener);
     coordinator.removeListener(_syncState);
+    HotkeyService().removeListener(_syncState);
     _motion.dispose();
     super.dispose();
   }
@@ -66,26 +85,106 @@ class _BubbleOverlayState extends State<BubbleOverlay>
             child: CustomPaint(painter: _WisprBackdropPainter()),
           ),
           SafeArea(
-            child: LayoutBuilder(
-              builder: (context, constraints) {
-                final wide = constraints.maxWidth >= 960;
-                if (!wide) return _compactLayout();
-                return Padding(
-                  padding: const EdgeInsets.all(20),
-                  child: Row(
-                    children: [
-                      _rail(),
-                      const SizedBox(width: 20),
-                      Expanded(child: _workspace()),
-                      const SizedBox(width: 20),
-                      SizedBox(width: 310, child: _recentPanel()),
-                    ],
+            child: Column(
+              children: [
+                _captionBar(),
+                Expanded(
+                  child: LayoutBuilder(
+                    builder: (context, constraints) {
+                      final wide = constraints.maxWidth >= 960;
+                      if (!wide) return _compactLayout();
+                      return Padding(
+                        padding: const EdgeInsets.fromLTRB(20, 0, 20, 20),
+                        child: Row(
+                          children: [
+                            _rail(),
+                            const SizedBox(width: 20),
+                            Expanded(child: _workspace()),
+                            const SizedBox(width: 20),
+                            SizedBox(width: 310, child: _recentPanel()),
+                          ],
+                        ),
+                      );
+                    },
                   ),
-                );
-              },
+                ),
+              ],
             ),
           ),
         ],
+      ),
+    );
+  }
+
+  /// The window ships with its title bar hidden, so the app draws its own
+  /// caption controls: drag area, minimize, maximize/restore and close.
+  Widget _captionBar() {
+    return SizedBox(
+      height: 36,
+      child: Row(
+        children: [
+          Expanded(
+            child: GestureDetector(
+              behavior: HitTestBehavior.translucent,
+              onPanStart: (_) => windowManager.startDragging(),
+              onTap: () {},
+              child: const SizedBox.expand(),
+            ),
+          ),
+          _captionButton(
+            icon: Icons.minimize_rounded,
+            tooltip: 'Minimize',
+            onPressed: () => windowManager.minimize(),
+          ),
+          const SizedBox(width: 2),
+          _captionButton(
+            icon: _maximized
+                ? Icons.close_fullscreen_rounded
+                : Icons.open_in_full_rounded,
+            tooltip: _maximized ? 'Restore' : 'Maximize',
+            onPressed: () => _maximized
+                ? windowManager.unmaximize()
+                : windowManager.maximize(),
+          ),
+          const SizedBox(width: 2),
+          _captionButton(
+            icon: Icons.close_rounded,
+            tooltip: 'Close',
+            danger: true,
+            onPressed: () => windowManager.close(),
+          ),
+          const SizedBox(width: 8),
+        ],
+      ),
+    );
+  }
+
+  Widget _captionButton({
+    required IconData icon,
+    required String tooltip,
+    required VoidCallback onPressed,
+    bool danger = false,
+  }) {
+    final scheme = Theme.of(context).colorScheme;
+    return Tooltip(
+      message: tooltip,
+      child: SizedBox(
+        width: 34,
+        height: 28,
+        child: IconButton(
+          padding: EdgeInsets.zero,
+          hoverColor: danger
+              ? Colors.red.withValues(alpha: 0.18)
+              : scheme.onSurface.withValues(alpha: 0.08),
+          style: IconButton.styleFrom(
+            foregroundColor: danger ? Colors.redAccent : scheme.onSurface,
+            shape: RoundedRectangleBorder(
+              borderRadius: BorderRadius.circular(6),
+            ),
+          ),
+          onPressed: onPressed,
+          icon: Icon(icon, size: 17),
+        ),
       ),
     );
   }
@@ -563,6 +662,18 @@ class _BubbleOverlayState extends State<BubbleOverlay>
     final scheme = Theme.of(context).colorScheme;
     final listening = coordinator.state == DictationState.listening;
     final processing = coordinator.state == DictationState.processing;
+    final holdToTalkAvailable =
+        !Platform.isLinux || SettingsStore.getLinuxKeyboardAccess();
+    final shortcutLabel = _hotkeyLabel();
+    final instruction = processing
+        ? 'Cleaning your words before they are typed. Press your shortcut to cancel.'
+        : holdToTalkAvailable
+        ? listening
+              ? 'Release $shortcutLabel to type, or tap twice quickly for hands-free recording.'
+              : 'Hold $shortcutLabel to dictate, or tap it twice for hands-free recording.'
+        : listening
+        ? 'Tap $shortcutLabel to finish dictating.'
+        : 'Tap $shortcutLabel or the oval to start dictating.';
     return AppSurface(
       padding: const EdgeInsets.all(28),
       shadow: true,
@@ -605,11 +716,7 @@ class _BubbleOverlayState extends State<BubbleOverlay>
                     ),
                     const SizedBox(height: 14),
                     Text(
-                      processing
-                          ? 'Cleaning your words before they are typed.'
-                          : listening
-                          ? 'Keep speaking. Straight will type when you stop.'
-                          : 'Press the oval, or use your shortcut.',
+                      instruction,
                       style: Theme.of(context).textTheme.bodyMedium?.copyWith(
                         color: scheme.onSurface.withValues(alpha: 0.6),
                       ),
@@ -884,6 +991,7 @@ class _BubbleOverlayState extends State<BubbleOverlay>
 
   String _stateLabel() => switch (coordinator.state) {
     DictationState.idle => 'Ready',
+    DictationState.starting => 'Starting microphone',
     DictationState.listening => 'Recording',
     DictationState.processing => 'Processing',
   };
@@ -927,6 +1035,7 @@ class _BubbleOverlayState extends State<BubbleOverlay>
     'whisper-small' => 'Whisper Small',
     'whisper-medium' => 'Whisper Medium',
     'moonshine-small-streaming-en' => 'Moonshine Small Streaming',
+    'moonshine-medium-streaming-en' => 'Moonshine Medium Streaming',
     'qwen3-asr-0.6b' => 'Qwen3-ASR 0.6B',
     _ => 'Whisper Base',
   };
@@ -1131,4 +1240,17 @@ class _SpeechRibbonPainter extends CustomPainter {
       oldDelegate.color != color ||
       oldDelegate.textColor != textColor ||
       oldDelegate.active != active;
+}
+
+/// Keeps the maximize/restore caption icon in step with the real window state.
+class _CaptionListener extends WindowListener {
+  _CaptionListener(this.onMaximized);
+
+  final void Function(bool maximized) onMaximized;
+
+  @override
+  void onWindowMaximize() => onMaximized(true);
+
+  @override
+  void onWindowRestore() => onMaximized(false);
 }

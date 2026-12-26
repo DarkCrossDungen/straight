@@ -17,28 +17,18 @@ class DesktopBubbleService {
   StraightCoordinator? _coordinator;
   ServerSocket? _server;
   Socket? _bubbleSocket;
-  Timer? _startupDelay;
   bool _bubbleReady = false;
   DictationState? _lastSentState;
   double _lastSentSpeechLevel = -1;
 
-  Future<void> initialize({
-    required StraightCoordinator coordinator,
-    required bool launchedAtLogin,
-  }) async {
+  Future<void> initialize({required StraightCoordinator coordinator}) async {
     _coordinator = coordinator;
     coordinator.addListener(_syncDictationState);
 
     // The shortcut port exists even with the bubble switched off.
     await _ensureServer();
     if (!SettingsStore.getDesktopBubbleEnabled()) return;
-    if (launchedAtLogin) {
-      _startupDelay = Timer(const Duration(minutes: 2), () {
-        unawaited(show());
-      });
-    } else {
-      await show();
-    }
+    await show();
   }
 
   Future<void> setEnabled(bool enabled) async {
@@ -46,8 +36,6 @@ class DesktopBubbleService {
     if (enabled) {
       await show();
     } else {
-      _startupDelay?.cancel();
-      _startupDelay = null;
       _send('hide');
     }
   }
@@ -110,10 +98,12 @@ class DesktopBubbleService {
               case 'show_main':
                 unawaited(_showMainWindow());
               case 'toggle_dictation':
-                _coordinator?.toggleDictation();
-                // One-shot clients (the desktop shortcut) leave as soon as
-                // they are served; the bubble keeps its connection open.
-                if (!identical(_bubbleSocket, socket)) socket.destroy();
+                if (identical(_bubbleSocket, socket)) {
+                  _coordinator?.toggleDictation();
+                } else {
+                  _coordinator?.toggleFromDesktopShortcut();
+                  socket.destroy();
+                }
               case 'show_settings':
                 unawaited(_showSettings());
             }
@@ -149,6 +139,10 @@ class DesktopBubbleService {
     final notice = coordinator.takeNotice();
     if (notice != null) _send('notice', {'text': notice});
   }
+
+  /// Sends the bubble back to its idle chip, used when Escape dismisses the
+  /// copy card.
+  void dismissCopyCard() => _send('show');
 
   Future<void> _showMainWindow() async {
     await windowManager.show();

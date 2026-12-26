@@ -42,8 +42,13 @@ List<int> _readPcm16Wav(String path) {
     offset = start + size + (size.isOdd ? 1 : 0);
   }
 
-  if (sampleRate != 16000 || channels != 1 || bitsPerSample != 16 || audio == null) {
-    throw StateError('Expected 16 kHz mono 16-bit WAV, got $sampleRate Hz / $channels channel(s) / $bitsPerSample bit');
+  if (sampleRate != 16000 ||
+      channels != 1 ||
+      bitsPerSample != 16 ||
+      audio == null) {
+    throw StateError(
+      'Expected 16 kHz mono 16-bit WAV, got $sampleRate Hz / $channels channel(s) / $bitsPerSample bit',
+    );
   }
 
   final samples = <int>[];
@@ -53,25 +58,33 @@ List<int> _readPcm16Wav(String path) {
   return samples;
 }
 
-Future<void> main() async {
-  // Dart itself can find an unrelated older ONNX Runtime on PATH. The packaged
-  // Flutter app has this DLL next to its executable; preload that same local
-  // copy for this standalone verification.
-  DynamicLibrary.open('native/prebuilt/onnxruntime.dll');
+Future<void> main(List<String> arguments) async {
+  if (!Platform.isLinux) {
+    throw UnsupportedError('This smoke tool is configured for Linux.');
+  }
+  if (arguments.length != 2) {
+    throw ArgumentError(
+      'Usage: dart run tool/moonshine_smoke.dart <model-directory> <16k-mono-pcm16.wav>',
+    );
+  }
+
+  DynamicLibrary.open('native/prebuilt/libonnxruntime.so.1');
   final engine = MoonshineEngine();
   final stopwatch = Stopwatch()..start();
-  const modelPath = 'models/moonshine/small-streaming-en';
-  const samplePath = 'native/moonshine/windows-cli-transcriber/cli-transcriber/beckett.wav';
+  final modelPath = arguments[0];
+  final samplePath = arguments[1];
 
-  print('Moonshine smoke: init start');
+  print('Moonshine smoke: init start for $modelPath');
   await engine.init(modelPath);
   print('Moonshine smoke: init ok in ${stopwatch.elapsedMilliseconds} ms');
 
   final samples = _readPcm16Wav(samplePath);
   stopwatch.reset();
-  print('Moonshine smoke: transcribe start');
+  print('Moonshine smoke: transcribe start (${samples.length / 16000}s audio)');
   final text = await engine.transcribe(samples);
-  print('Moonshine smoke: transcribe ok in ${stopwatch.elapsedMilliseconds} ms');
+  print(
+    'Moonshine smoke: transcribe ok in ${stopwatch.elapsedMilliseconds} ms',
+  );
   print('Moonshine smoke: result="$text"');
 
   await engine.dispose();

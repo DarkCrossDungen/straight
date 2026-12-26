@@ -11,13 +11,19 @@ class TypingAccess {
 
   static bool get isSupported => Platform.isLinux;
 
+  // Probed once per process: every dictation used to spawn a gsettings call,
+  // and the answer only changes when the user or a system update flips it.
+  static bool? _cached;
+
   /// Whether the desktop exposes app text trees to the accessibility bus.
   /// Null when the desktop does not use this schema (KDE, XFCE, ...).
-  static Future<bool?> isEnabled() async {
+  static Future<bool?> isEnabled({bool refresh = false}) async {
+    if (!refresh && _cached != null) return _cached;
     try {
       final result = await Process.run('gsettings', ['get', _schema, _key]);
       if (result.exitCode != 0) return null;
-      return (result.stdout as String).trim() == 'true';
+      _cached = (result.stdout as String).trim() == 'true';
+      return _cached;
     } catch (_) {
       return null;
     }
@@ -31,7 +37,7 @@ class TypingAccess {
         ['set', _schema, _key, 'true'],
       );
       if (result.exitCode != 0) return null;
-      return await isEnabled();
+      return await isEnabled(refresh: true);
     } catch (_) {
       return null;
     }

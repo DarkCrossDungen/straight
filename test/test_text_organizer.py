@@ -50,6 +50,64 @@ class TextOrganizerTests(unittest.TestCase):
             "The launch is ready.\n\nOn another note the budget changed.",
         )
 
+    def test_formats_user_moonshine_medium_example_conservatively(self):
+        source = (
+            "So? I think that you would be the first one to become A better one "
+            "I think That you should give me a better Results from you. you see "
+            "the above text was printed by moonshine medium and the results are "
+            "acurate not mistakes now i want you to work on the formating style."
+        )
+        self.assertEqual(
+            organize(source),
+            "So? I think that you would be the first one to become a better one. "
+            "I think that you should give me a better results from you.\n\n"
+            "You see the above text was printed by Moonshine Medium and the results "
+            "are acurate not mistakes. Now I want you to work on the formating style.",
+        )
+
+    def test_backtrack_discards_only_the_current_unfinished_sentence(self):
+        self.assertEqual(
+            organize("Keep this sentence. The time is two, actually three."),
+            "Keep this sentence. Three.",
+        )
+
+    def test_formatted_numbered_list_requires_explicit_number_markers(self):
+        self.assertEqual(
+            organize("Please buy one apple and two oranges."),
+            "Please buy one apple and two oranges.",
+        )
+        self.assertEqual(
+            organize("Agenda: one. Budget, two. Timeline, three. Risks"),
+            "Agenda:\n1. Budget\n2. Timeline\n3. Risks",
+        )
+
+    def test_converts_spoken_punctuation(self):
+        self.assertEqual(
+            organize("Send the report comma please"),
+            "Send the report, please",
+        )
+
+    def test_formats_quotes_and_parentheses(self):
+        self.assertEqual(
+            organize(
+                "She said open quote hello comma world close quote "
+                "open parenthesis quietly close parenthesis"
+            ),
+            "She said “hello, world” (quietly)",
+        )
+
+    def test_capitalizes_after_sentence_restart(self):
+        self.assertEqual(
+            organize("The launch is ready now I think we can ship."),
+            "The launch is ready. Now I think we can ship.",
+        )
+
+    def test_preserves_meaningful_like_and_common_names(self):
+        self.assertEqual(
+            organize("I like the name Moonshine Medium."),
+            "I like the name Moonshine Medium.",
+        )
+
     def test_invalid_cleanup_level_is_rejected(self):
         with self.assertRaises(ValueError):
             organize("Hello", "extreme")

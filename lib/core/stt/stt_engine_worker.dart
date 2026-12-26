@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:isolate';
+import 'dart:typed_data';
 
 import 'moonshine_engine.dart';
 import 'qwen_asr_engine.dart';
@@ -52,8 +53,15 @@ class SttEngineWorker {
     await _request('vocabulary', {'terms': terms});
   }
 
-  Future<String> transcribe(List<int> audio) async =>
-      (await _request('transcribe', {'audio': audio})) as String;
+  /// The PCM buffer is transferred, not copied: a multi-second utterance is
+  /// hundreds of thousands of int16 samples and serializing them costs real
+  /// time on every release of the hotkey.
+  Future<String> transcribe(List<int> audio) async {
+    final TypedData buffer =
+        audio is TypedData ? audio as TypedData : Uint16List.fromList(audio);
+    final transferable = TransferableTypedData.fromList([buffer]);
+    return (await _request('transcribe', {'audio': transferable})) as String;
+  }
 
   Future<Object?> _request(
     String method, [
@@ -114,9 +122,11 @@ void _runSttEngine(SendPort responses) {
           responses.send({'id': id, 'result': null});
           return;
         case 'transcribe':
-          final result = await engine!.transcribe(
-            List<int>.from(message['audio'] as List),
-          );
+          final payload = message['audio'];
+          final List<int> samples = payload is TransferableTypedData
+              ? payload.materialize().asUint16List()
+              : List<int>.from(payload as List);
+          final result = await engine!.transcribe(samples);
           responses.send({'id': id, 'result': result});
           return;
         case 'dispose':

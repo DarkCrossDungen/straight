@@ -4,6 +4,10 @@ import 'package:path_provider/path_provider.dart';
 import 'dart:io';
 import 'app_navigation.dart';
 import 'hotkey/hotkey_service.dart';
+import 'hotkey/hotkey_gesture.dart';
+import 'hotkey/input_access.dart';
+import 'hotkey/keyboard_watcher.dart';
+import '../shared/widgets/password_prompt_dialog.dart';
 import 'stt/stt_pipeline.dart';
 import 'injection/text_injector.dart';
 import 'injection/typing_access.dart';
@@ -15,10 +19,11 @@ import 'storage/settings_store.dart';
 import 'storage/dictionary_store.dart';
 import 'storage/work_profile_store.dart';
 import '../shared/widgets/typing_prompt_dialog.dart';
+import '../features/bubble/desktop_bubble_service.dart';
 import 'windows/active_app_service.dart';
 import 'windows/media_control_service.dart';
 
-enum DictationState { idle, listening, processing }
+enum DictationState { idle, starting, listening, processing }
 
 class StraightCoordinator extends ChangeNotifier {
   final HotkeyService hotkeyService = HotkeyService();
@@ -41,17 +46,32 @@ class StraightCoordinator extends ChangeNotifier {
   bool _cleanupModelReady = false;
   String? _copyFallbackText;
   String? get copyFallbackText => _copyFallbackText;
+  bool _copyCardShowing = false;
+  bool _typingTargetPresent = true;
   String? _notice;
   Completer<String?>? _pronunciationCapture;
   bool get isCapturingPronunciation => _pronunciationCapture != null;
   bool _discardNextTranscription = false;
   bool _hotkeyRegistered = true;
+  bool _hotkeyDown = false;
   DateTime? _hotkeyPressedAt;
   Timer? _hotkeyReleaseWatcher;
-  bool _toggleQueuedDuringProcessing = false;
+  Timer? _gestureTimer;
+  Timer? _escapeTimer;
+  Timer? _controlEscapeTimer;
+  Future<void> _speechModelOperation = Future<void>.value();
+  bool _speechModelExplicitlyUnloaded = false;
+  bool _lockedRecording = false;
+  bool _releasePending = false;
+  bool _discardProcessing = false;
+  int _dictationGeneration = 0;
+  int _escapePresses = 0;
+  int _controlEscapePresses = 0;
+  KeyboardWatcher? _keyboardWatcher;
   bool _mediaWasPaused = false;
   bool _startInFlight = false;
   bool _stopInFlight = false;
+  bool _pendingDictationStart = false;
   bool _modelLoadStarted = false;
   String? _lastActiveApp;
   String? get lastActiveApp => _lastActiveApp;
@@ -61,6 +81,7 @@ class StraightCoordinator extends ChangeNotifier {
   void _setState(DictationState s) {
     _state = s;
     if (s != DictationState.listening) _speechLevel = 0;
+    _watchEscapeWhileDictating();
     notifyListeners();
   }
 
@@ -85,14 +106,14 @@ class StraightCoordinator extends ChangeNotifier {
   }
 
   Future<void> init() async {
-    await SettingsStore.migrateDefaultBehaviorToPushToTalk();
     await SettingsStore.migrateSttModelForPlatform();
-    unawaited(sttPipeline.prepareMicrophone());
+    await hotkeyService.stop();
 
     hotkeyService.init(
-      onHotkeyTriggered: toggleDictation,
       onKeyDown: _onKeyDown,
       onKeyUp: _onKeyUp,
+      onEscape: _onEscapePress,
+      onControlEscape: _onControlEscapePress,
     );
     // On Linux the desktop owns the key and notifies us over the control port,
     // so grabbing a shortcut inside the app would only ever fail.
@@ -153,19 +174,81 @@ class StraightCoordinator extends ChangeNotifier {
     await refreshDictionary();
   }
 
-  void _onKeyDown() {
-    if (!Platform.isWindows || !SettingsStore.getPushToTalk()) return;
-    if (_hotkeyPressedAt != null) return;
-    _hotkeyPressedAt = DateTime.now();
-    _hotkeyReleaseWatcher = Timer.periodic(const Duration(milliseconds: 8), (
-      _,
-    ) {
-      if (!hotkeyService.isCurrentHotkeyHeld()) _handleHotkeyRelease();
+  Future<void> _initializeLinuxKeyboardAccess() async {
+    final hasPreference = SettingsStore.hasLinuxKeyboardAccessPreference();
+    if (!hasPreference) {
+      if (!await InputAccess.isReadable()) return;
+      await _startKeyboardWatcher();
+      if (_keyboardWatcher != null) {
+        await SettingsStore.setLinuxKeyboardAccess(true);
+      }
+      return;
+    }
+    if (!SettingsStore.getLinuxKeyboardAccess()) return;
+    if (await InputAccess.isReadable()) {
+      await _startKeyboardWatcher();
+    } else {
+      await SettingsStore.setLinuxKeyboardAccess(false);
+    }
+  }
+
+  Future<void> _startKeyboardWatcher() async {
+    if (_keyboardWatcher != null) return;
+    final watcher = await KeyboardWatcher.start(
+      HotkeySpec.fromSettings(SettingsStore.getHotkey()),
+    );
+    if (watcher == null) {
+      await SettingsStore.setLinuxKeyboardAccess(false);
+      _setStatus(
+        'Keyboard access unavailable. Hold-to-talk and Escape are off.',
+        alert: true,
+      );
+      return;
+    }
+    _keyboardWatcher = watcher;
+    watcher.events.listen((event) {
+      if (event.isHotkey) {
+        if (event.isDown) {
+          _onKeyDown();
+        } else {
+          _handleHotkeyRelease();
+        }
+      } else if (event.keyCode == 1 && event.isDown) {
+        _handleEscape(event.controlPressed);
+      }
     });
-    if (_state == DictationState.idle) {
+  }
+
+  void _watchEscapeWhileDictating() {
+    if (!Platform.isLinux) return;
+    if ((_state != DictationState.idle && _state != DictationState.starting) ||
+        _startInFlight) {
+      _keyboardWatcher?.watchEscape();
+    } else {
+      _keyboardWatcher?.unwatchEscape();
+    }
+  }
+
+  void _onKeyDown() {
+    if (Platform.isLinux && _keyboardWatcher == null) {
+      _lockedRecording = true;
       unawaited(_startDictation());
-    } else if (_state == DictationState.processing) {
-      _toggleQueuedDuringProcessing = true;
+      return;
+    }
+    if (_hotkeyDown) return;
+    _hotkeyDown = true;
+    _hotkeyPressedAt = DateTime.now();
+    _releasePending = false;
+    if (!Platform.isLinux || _keyboardWatcher != null) {
+      _handleGesturePress();
+    }
+
+    if (Platform.isWindows) {
+      _hotkeyReleaseWatcher = Timer.periodic(const Duration(milliseconds: 8), (
+        _,
+      ) {
+        if (!hotkeyService.isCurrentHotkeyHeld()) _handleHotkeyRelease();
+      });
     }
   }
 
@@ -174,16 +257,126 @@ class StraightCoordinator extends ChangeNotifier {
   }
 
   void _handleHotkeyRelease() {
+    if (!_hotkeyDown) return;
+    _hotkeyDown = false;
     _hotkeyReleaseWatcher?.cancel();
     _hotkeyReleaseWatcher = null;
-    if (!SettingsStore.getPushToTalk()) return;
+
+    final releasedAt = DateTime.now();
+    final pressedAt = _hotkeyPressedAt ?? releasedAt;
     _hotkeyPressedAt = null;
-    if (_state == DictationState.listening &&
-        (_startInFlight || sttPipeline.state == SttPipelineState.listening)) {
-      unawaited(_stopDictation());
-    } else if (_state == DictationState.processing) {
-      _toggleQueuedDuringProcessing = false;
+    if (_lockedRecording) return;
+
+    _gestureTimer?.cancel();
+    if (HotkeyGesture.isHold(pressedAt: pressedAt, releasedAt: releasedAt)) {
+      if (_startInFlight || _pendingDictationStart) {
+        _releasePending = true;
+      } else if (_state == DictationState.listening) {
+        unawaited(_stopDictation());
+      }
+      return;
     }
+
+    // A tap captures only up to the window it fell inside, so the release that
+    // lands early still ends the capture rather than being ignored.
+    _gestureTimer = Timer(HotkeyGesture.doublePressWindow, () {
+      if (_lockedRecording) return;
+      if (_startInFlight) {
+        _releasePending = true;
+      } else if (_state == DictationState.listening) {
+        unawaited(_stopDictation());
+      }
+    });
+  }
+
+  void _handleGesturePress() {
+    final action = HotkeyGesture.onPress(
+      state: switch (_state) {
+        DictationState.idle ||
+        DictationState.starting => HotkeyGestureState.idle,
+        DictationState.listening => HotkeyGestureState.listening,
+        DictationState.processing => HotkeyGestureState.processing,
+      },
+      locked: _lockedRecording,
+    );
+    switch (action) {
+      case HotkeyGestureAction.start:
+        if (_startInFlight || _stopInFlight) return;
+        _lockedRecording = false;
+        unawaited(_startDictation());
+        break;
+      case HotkeyGestureAction.stop:
+        _lockedRecording = false;
+        _gestureTimer?.cancel();
+        unawaited(_stopDictation());
+        break;
+      case HotkeyGestureAction.cancel:
+        unawaited(cancelDictation());
+        break;
+      case HotkeyGestureAction.ignore:
+        break;
+    }
+  }
+
+  void _handleEscape(bool controlPressed) {
+    // Escape is the documented way out of the copy card, so it must dismiss
+    // the card rather than also arming the triple-press model unload.
+    if (!controlPressed && _copyCardShowing) {
+      _dismissCopyCard();
+      return;
+    }
+    if (controlPressed) {
+      _escapeTimer?.cancel();
+      _escapePresses = 0;
+      _controlEscapePresses++;
+      _controlEscapeTimer?.cancel();
+      _controlEscapeTimer = Timer(const Duration(seconds: 2), () {
+        _controlEscapePresses = 0;
+      });
+      if (_controlEscapePresses >= 2) {
+        _controlEscapePresses = 0;
+        _controlEscapeTimer?.cancel();
+        unawaited(refreshSpeechModel());
+      }
+      return;
+    }
+    _controlEscapeTimer?.cancel();
+    _controlEscapePresses = 0;
+    _escapePresses++;
+    _escapeTimer?.cancel();
+    if (_state != DictationState.idle || _startInFlight) {
+      unawaited(cancelDictation());
+    }
+    _escapeTimer = Timer(const Duration(milliseconds: 700), () {
+      _escapePresses = 0;
+    });
+    if (_escapePresses >= 3) {
+      _escapePresses = 0;
+      _escapeTimer?.cancel();
+      _escapeTimer = null;
+      if (_state == DictationState.idle) unawaited(_unloadSpeechModel());
+    }
+  }
+
+  void _onEscapePress() => _handleEscape(false);
+
+  void _onControlEscapePress() => _handleEscape(true);
+
+  Future<void> _unloadSpeechModel() async {
+    if (_state != DictationState.idle || _startInFlight) {
+      await cancelDictation();
+    }
+    _speechModelExplicitlyUnloaded = true;
+    _modelLoadStarted = false;
+    final operation = _speechModelOperation.then((_) async {
+      if (!_speechModelExplicitlyUnloaded) return;
+      await sttPipeline.unloadModel();
+    });
+    _speechModelOperation = operation.catchError((Object error) {
+      debugPrint('Speech model unload failed: $error');
+    });
+    await _speechModelOperation;
+    _setStatus('Speech model unloaded');
   }
 
   Future<void> refreshDictionary() async {
@@ -204,25 +397,119 @@ class StraightCoordinator extends ChangeNotifier {
 
   Future<void> bootstrap() async {
     await init();
-    await refreshSpeechModel();
-    await refreshCleanupModel();
+    unawaited(_initializeLinuxKeyboardAccess());
+    await Future.wait([refreshSpeechModel(), refreshCleanupModel()]);
+  }
+
+  void loadModelsInBackground() {
+    if (Platform.isLinux) unawaited(_initializeLinuxKeyboardAccess());
+    if (!_modelLoadStarted && !sttPipeline.isInitialized) {
+      unawaited(refreshSpeechModel());
+    }
+    unawaited(refreshCleanupModel());
+  }
+
+  /// Sends the bubble back to its idle chip after the user pressed Escape on
+  /// the copy card.
+  void _dismissCopyCard() {
+    _copyCardShowing = false;
+    _copyFallbackText = null;
+    DesktopBubbleService.instance.dismissCopyCard();
   }
 
   void toggleDictation() {
     switch (_state) {
       case DictationState.idle:
+        _lockedRecording = true;
         unawaited(_startDictation());
         break;
+      case DictationState.starting:
+        if (_pendingDictationStart && !_startInFlight) {
+          _pendingDictationStart = false;
+          _lockedRecording = false;
+          _setStatus('Dictation cancelled');
+          _setState(DictationState.idle);
+        }
+        break;
       case DictationState.listening:
+        _lockedRecording = false;
+        _gestureTimer?.cancel();
         unawaited(_stopDictation());
         break;
       case DictationState.processing:
-        _toggleQueuedDuringProcessing = !_toggleQueuedDuringProcessing;
+        unawaited(cancelDictation());
         break;
     }
   }
 
-  Future<bool> reloadHotkey() => hotkeyService.reloadFromSettings();
+  void toggleFromDesktopShortcut() {
+    if (Platform.isLinux && _keyboardWatcher != null) return;
+    toggleDictation();
+  }
+
+  Future<void> enableLinuxKeyboardAccess() async {
+    var readable = await InputAccess.isReadable();
+    if (!readable) {
+      final context = appNavigatorKey.currentContext;
+      if (context == null) return;
+      final granted = await requestInputAccess(context);
+      if (!granted) return;
+      readable = await InputAccess.isReadable();
+      if (!readable) {
+        _setStatus('Restart the app to apply keyboard access');
+        return;
+      }
+    }
+    await SettingsStore.setLinuxKeyboardAccess(true);
+    await _keyboardWatcher?.dispose();
+    _keyboardWatcher = null;
+    await _startKeyboardWatcher();
+  }
+
+  Future<void> disableLinuxKeyboardAccess() async {
+    await SettingsStore.setLinuxKeyboardAccess(false);
+    await _keyboardWatcher?.dispose();
+    _keyboardWatcher = null;
+  }
+
+  Future<void> cancelDictation() async {
+    _dictationGeneration++;
+    _discardProcessing = true;
+    if (_state == DictationState.idle && !_startInFlight) {
+      _pendingDictationStart = false;
+      _finishPronunciationCapture(null);
+      return;
+    }
+    _pendingDictationStart = false;
+    _lockedRecording = false;
+    _releasePending = false;
+    _copyCardShowing = false;
+    _hotkeyDown = false;
+    _hotkeyPressedAt = null;
+    _hotkeyReleaseWatcher?.cancel();
+    _hotkeyReleaseWatcher = null;
+    _gestureTimer?.cancel();
+    _escapeTimer?.cancel();
+    _controlEscapeTimer?.cancel();
+    _setStatus('Dictation cancelled');
+    _setState(DictationState.idle);
+    try {
+      await sttPipeline.cancel();
+    } finally {
+      await _resumeMediaIfNeeded();
+      _finishPronunciationCapture(null);
+    }
+  }
+
+  Future<bool> reloadHotkey() async {
+    if (Platform.isLinux && _keyboardWatcher != null) {
+      _keyboardWatcher!.updateSpec(
+        HotkeySpec.fromSettings(SettingsStore.getHotkey()),
+      );
+      return true;
+    }
+    return hotkeyService.reloadFromSettings();
+  }
 
   /// Captures one short hotkey dictation for a dictionary entry. The result is
   /// deliberately not inserted or added to normal history.
@@ -257,47 +544,80 @@ class StraightCoordinator extends ChangeNotifier {
   }
 
   Future<void> _startDictation() async {
-    if (!sttPipeline.isInitialized) {
-      // The speech model is still loading (bootstrap runs after the first
-      // frame). Don't dead-end the press: kick off the load and tell the user
-      // to try again in a moment instead of showing a permanent error.
-      if (!_modelLoadStarted) {
-        _modelLoadStarted = true;
-        unawaited(refreshSpeechModel());
-      }
-      _setStatus('Loading speech model — press again in a moment');
+    if (_startInFlight) {
+      if (!_hotkeyDown) _releasePending = true;
+      return;
+    }
+    if (_pendingDictationStart &&
+        sttPipeline.state != SttPipelineState.listening) {
+      _pendingDictationStart = false;
+      _lockedRecording = false;
+      _setStatus('Dictation cancelled');
+      unawaited(sttPipeline.cancel());
       _setState(DictationState.idle);
       return;
+    }
+    if (_stopInFlight) {
+      _releasePending = true;
+      return;
+    }
+    _discardProcessing = false;
+    _copyCardShowing = false;
+    if (!sttPipeline.isInitialized && _speechModelExplicitlyUnloaded) {
+      _setStatus('Speech model unloaded — press Ctrl+Escape twice to reload');
+      _setState(DictationState.idle);
+      return;
+    }
+    if (!sttPipeline.isInitialized) {
+      _pendingDictationStart = true;
+      if (!_modelLoadStarted) loadModelsInBackground();
     }
     // A second press arriving mid-start must not open two recorders on the same
     // device; the state guard above is the only thing standing between them.
     if (_startInFlight) return;
     _startInFlight = true;
-    // The bubble must answer the press immediately so the hotkey feels live.
-    _setStatus('Listening for speech...');
-    _setState(DictationState.listening);
+    _setStatus('Starting microphone...');
+    _setState(DictationState.starting);
     try {
-      // The microphone opens before anything that could block on D-Bus, so
-      // speech is captured from the first frame the bubble is visible.
-      final recorderStart = sttPipeline.start();
-      unawaited(
-        recorderStart.catchError((Object error) {
-          debugPrint('Recorder start failed: $error');
-          _setStatus('Microphone did not start — try again', alert: true);
-          _setState(DictationState.idle);
-          unawaited(_resumeMediaIfNeeded());
-        }),
-      );
       unawaited(_ensureTypingAccess());
       textInjector.captureFocus();
-      _mediaWasPaused = await _mediaControlService.pauseIfPlaying();
+      _typingTargetPresent = textInjector.hasTypingTarget;
+      await sttPipeline.start();
+      _pendingDictationStart = false;
+      if (sttPipeline.state == SttPipelineState.listening) {
+        _setStatus('Listening for speech...');
+      }
       if (_state == DictationState.listening) {
-        await recorderStart;
+        final generation = _dictationGeneration;
+        final paused = await _mediaControlService.pauseIfPlaying();
+        if (generation == _dictationGeneration &&
+            _state == DictationState.listening) {
+          _mediaWasPaused = paused;
+        } else if (paused) {
+          await _mediaControlService.resumeIfPausedByStraight();
+        }
       } else {
         await _resumeMediaIfNeeded();
       }
+    } catch (error) {
+      debugPrint('Recorder start failed: $error');
+      _setStatus(
+        error.toString().contains('Microphone permission denied')
+            ? 'Microphone permission denied'
+            : 'Microphone did not start — try again',
+        alert: true,
+      );
+      _setState(DictationState.idle);
+      await _resumeMediaIfNeeded();
     } finally {
       _startInFlight = false;
+      _watchEscapeWhileDictating();
+      if (_releasePending) {
+        _releasePending = false;
+        if (!_lockedRecording && _state == DictationState.listening) {
+          unawaited(_stopDictation());
+        }
+      }
     }
   }
 
@@ -321,21 +641,21 @@ class StraightCoordinator extends ChangeNotifier {
   Future<void> _stopDictation() async {
     if (_stopInFlight) return;
     _stopInFlight = true;
+    _gestureTimer?.cancel();
+    _gestureTimer = null;
     try {
       await sttPipeline.stop();
       _setState(DictationState.idle);
     } catch (error) {
-      // A recorder that dies mid-session still ends the session: leaving the
-      // bubble listening is the failure the user sees as a stuck pill.
       debugPrint('Stop failed: $error');
       _setStatus('Dictation stopped', alert: true);
       _setState(DictationState.idle);
     } finally {
       _stopInFlight = false;
       await _resumeMediaIfNeeded();
-      if (_toggleQueuedDuringProcessing) {
-        _toggleQueuedDuringProcessing = false;
-        unawaited(_startDictation());
+      if (_releasePending) {
+        _releasePending = false;
+        if (!_hotkeyDown) unawaited(_startDictation());
       }
     }
   }
@@ -347,6 +667,8 @@ class StraightCoordinator extends ChangeNotifier {
   }
 
   Future<void> _onTranscription(String rawText) async {
+    final generation = _dictationGeneration;
+    if (_discardProcessing || _state == DictationState.idle) return;
     if (_pronunciationCapture != null) {
       _finishPronunciationCapture(rawText);
       _setStatus('Pronunciation captured');
@@ -383,11 +705,21 @@ class StraightCoordinator extends ChangeNotifier {
               pauseDurationMs: pauseDuration,
             )
           : dictationPipeline.process(rawText, pauseDurationMs: pauseDuration);
+      if (_discardProcessing || generation != _dictationGeneration) return;
       final organizedText = await _pythonTextOrganizer.organize(cleaned.text);
+      if (_discardProcessing || generation != _dictationGeneration) return;
 
-      final inserted = await textInjector.inject(organizedText);
+      // With no field and no window focused there is nowhere to type, so the
+      // transcript goes to the bubble's copy card instead of being guessed at
+      // a random window.
+      final hadTypingTarget = _typingTargetPresent;
+      final inserted = hadTypingTarget
+          ? await textInjector.inject(organizedText)
+          : false;
+      if (_discardProcessing || generation != _dictationGeneration) return;
       if (!inserted && organizedText.trim().isNotEmpty) {
         _copyFallbackText = organizedText;
+        _copyCardShowing = true;
       }
 
       await HistoryStore.addEntry({
@@ -398,14 +730,22 @@ class StraightCoordinator extends ChangeNotifier {
         'profileId': profile?['id'] ?? '',
       });
 
-      _setStatus(
-        inserted ? 'Text inserted' : 'Could not type — copied to clipboard',
-      );
+      if (_copyCardShowing) {
+        _setStatus(
+          hadTypingTarget
+              ? 'Could not type — copied to clipboard'
+              : 'No text field focused — copy it from the bubble',
+        );
+      } else {
+        _setStatus('Text inserted');
+      }
     } catch (error) {
       debugPrint('Dictation processing failed: $error');
       _setStatus('Dictation failed — try again', alert: true);
     } finally {
-      _setState(DictationState.idle);
+      if (generation == _dictationGeneration) {
+        _setState(DictationState.idle);
+      }
     }
   }
 
@@ -424,8 +764,12 @@ class StraightCoordinator extends ChangeNotifier {
   String _devQwenPath() =>
       'models${Platform.pathSeparator}qwen${Platform.pathSeparator}Qwen3-ASR-0.6B';
 
-  String _devMoonshinePath() =>
-      'models${Platform.pathSeparator}moonshine${Platform.pathSeparator}small-streaming-en';
+  String _devMoonshinePath(String modelId) {
+    final modelName = modelId == 'moonshine-medium-streaming-en'
+        ? 'medium-streaming-en'
+        : 'small-streaming-en';
+    return 'models${Platform.pathSeparator}moonshine${Platform.pathSeparator}$modelName';
+  }
 
   Future<String?> _findDevPath(
     String relativePath, {
@@ -459,9 +803,10 @@ class StraightCoordinator extends ChangeNotifier {
     if (modelId == 'qwen3-asr-0.6b') {
       final devQwen = await _findDevPath(_devQwenPath(), directory: true);
       if (devQwen != null) return devQwen;
-    } else if (modelId == 'moonshine-small-streaming-en') {
+    } else if (modelId == 'moonshine-small-streaming-en' ||
+        modelId == 'moonshine-medium-streaming-en') {
       final devMoonshine = await _findDevPath(
-        _devMoonshinePath(),
+        _devMoonshinePath(modelId),
         directory: true,
       );
       if (devMoonshine != null) return devMoonshine;
@@ -483,7 +828,7 @@ class StraightCoordinator extends ChangeNotifier {
     );
     final qwenDir = Directory('${modelsDir.path}${Platform.pathSeparator}qwen');
     final moonshineDir = Directory(
-      '${modelsDir.path}${Platform.pathSeparator}moonshine${Platform.pathSeparator}small-streaming-en',
+      '${modelsDir.path}${Platform.pathSeparator}moonshine${Platform.pathSeparator}${modelId == 'moonshine-medium-streaming-en' ? 'medium-streaming-en' : 'small-streaming-en'}',
     );
 
     switch (modelId) {
@@ -494,6 +839,7 @@ class StraightCoordinator extends ChangeNotifier {
       case 'qwen3-asr-0.6b':
         return '${qwenDir.path}${Platform.pathSeparator}Qwen3-ASR-0.6B';
       case 'moonshine-small-streaming-en':
+      case 'moonshine-medium-streaming-en':
         return moonshineDir.path;
       case 'whisper-base':
       default:
@@ -504,38 +850,71 @@ class StraightCoordinator extends ChangeNotifier {
   Future<void> refreshSpeechModel() async {
     _selectedSttModel = SettingsStore.getSttModel();
     _selectedLlmModel = SettingsStore.getLlmModel();
+    _speechModelExplicitlyUnloaded = false;
+    _modelLoadStarted = true;
     _setStatus('Loading speech model...');
 
     final modelPath = await _resolveSpeechModelPath(_selectedSttModel);
     final modelExists =
         _selectedSttModel == 'qwen3-asr-0.6b' ||
-            _selectedSttModel == 'moonshine-small-streaming-en'
+            _selectedSttModel == 'moonshine-small-streaming-en' ||
+            _selectedSttModel == 'moonshine-medium-streaming-en'
         ? await Directory(modelPath).exists()
         : await File(modelPath).exists();
     if (!modelExists) {
       _setStatus('Speech model missing: $_selectedSttModel', alert: true);
+      _modelLoadStarted = false;
+      _pendingDictationStart = false;
+      _lockedRecording = false;
+      if (_state == DictationState.starting) _setState(DictationState.idle);
       return;
     }
 
-    try {
-      // A reload can be requested while dictation is active. Stop and replace
-      // the engine without disposing the recorder used by later dictation.
-      await sttPipeline.unloadModel();
-      await sttPipeline.init(modelPath);
-      unawaited(sttPipeline.prepareMicrophone());
-      await refreshDictionary();
-      _setStatus(
-        _hotkeyRegistered
-            ? 'Ready to dictate'
-            : 'Hotkey unavailable. Choose another shortcut in Settings.',
-        alert: !_hotkeyRegistered,
-      );
-    } catch (e) {
-      _setStatus('Could not load speech model', alert: true);
-      debugPrint('Model load error: $e');
-    } finally {
-      _modelLoadStarted = false;
-    }
+    final operation = _speechModelOperation.then((_) async {
+      if (_speechModelExplicitlyUnloaded) {
+        _modelLoadStarted = false;
+        return;
+      }
+      try {
+        if (sttPipeline.isInitialized &&
+            (_state == DictationState.listening ||
+                _state == DictationState.processing ||
+                _startInFlight)) {
+          await cancelDictation();
+        }
+        if (_pendingDictationStart && !sttPipeline.isInitialized) {
+          await sttPipeline.stop();
+        }
+        if (sttPipeline.isInitialized) await sttPipeline.unloadModel();
+        await sttPipeline.init(modelPath);
+        if (_pendingDictationStart &&
+            sttPipeline.state == SttPipelineState.processing) {
+          _pendingDictationStart = false;
+          _lockedRecording = false;
+        }
+        await refreshDictionary();
+        _setStatus(
+          _hotkeyRegistered
+              ? 'Ready to dictate'
+              : 'Hotkey unavailable. Choose another shortcut in Settings.',
+          alert: !_hotkeyRegistered,
+        );
+        if (_pendingDictationStart) {
+          _pendingDictationStart = false;
+          unawaited(_startDictation());
+        }
+      } catch (error) {
+        _setStatus('Could not load speech model', alert: true);
+        _pendingDictationStart = false;
+        _lockedRecording = false;
+        if (_state == DictationState.starting) _setState(DictationState.idle);
+        debugPrint('Model load error: $error');
+      } finally {
+        _modelLoadStarted = false;
+      }
+    });
+    _speechModelOperation = operation;
+    await operation;
   }
 
   Future<String?> _resolveCleanupModelPath(String modelId) async {
@@ -605,6 +984,10 @@ class StraightCoordinator extends ChangeNotifier {
   @override
   void dispose() {
     _hotkeyReleaseWatcher?.cancel();
+    _gestureTimer?.cancel();
+    _escapeTimer?.cancel();
+    _controlEscapeTimer?.cancel();
+    _keyboardWatcher?.dispose();
     unawaited(_resumeMediaIfNeeded());
     _finishPronunciationCapture(null);
     hotkeyService.dispose();

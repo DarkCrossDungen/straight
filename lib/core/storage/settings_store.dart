@@ -4,10 +4,10 @@ import 'storage_service.dart';
 
 class SettingsStore {
   static final defaultSttModel = Platform.isLinux
-      ? 'moonshine-small-streaming-en'
+      ? 'moonshine-medium-streaming-en'
       : 'whisper-base';
   static const defaultLlmModel = 'none';
-  static const _pushToTalkMigrationKey = 'migratedToPushToTalkDefault';
+  static const _mediumModelMigrationKey = 'mediumModelMigrationDone';
 
   // GNOME leaves Alt+Space free and Wayland cannot deliver a key release, so
   // the Linux port defaults to the press-again-to-stop combination.
@@ -60,33 +60,23 @@ class SettingsStore {
   static Future<void> setSttModel(String value) async =>
       StorageService.settings.put('sttModel', value);
 
-  static Future<void> migrateDefaultBehaviorToPushToTalk() async {
-    final migrated =
-        StorageService.settings.get(
-              _pushToTalkMigrationKey,
-              defaultValue: false,
-            )
-            as bool;
-    if (migrated) return;
-
-    final current =
-        StorageService.settings.get('pushToTalk', defaultValue: false) as bool;
-    if (!current) {
-      await StorageService.settings.put('pushToTalk', true);
-    }
-    await StorageService.settings.put(_pushToTalkMigrationKey, true);
-  }
-
   static Future<void> migrateSttModelForPlatform() async {
     final current = getSttModel();
     if (Platform.isLinux) {
-      if (current != 'moonshine-small-streaming-en') {
+      if (!StorageService.settings.get(
+            _mediumModelMigrationKey,
+            defaultValue: false,
+          ) ||
+          (current != 'moonshine-small-streaming-en' &&
+              current != 'moonshine-medium-streaming-en')) {
         await StorageService.settings.put(
           'sttModel',
-          'moonshine-small-streaming-en',
+          'moonshine-medium-streaming-en',
         );
+        await StorageService.settings.put(_mediumModelMigrationKey, true);
       }
-    } else if (current == 'moonshine-small-streaming-en') {
+    } else if (current == 'moonshine-small-streaming-en' ||
+        current == 'moonshine-medium-streaming-en') {
       await StorageService.settings.put('sttModel', defaultSttModel);
     }
   }
@@ -101,10 +91,8 @@ class SettingsStore {
   // Linux has no in-app hotkey, so the shortcut is a desktop entry that needs
   // an instance already listening. Autostart keeps the first press instant.
   static bool getStartOnBoot() =>
-      StorageService.settings.get(
-        'startOnBoot',
-        defaultValue: Platform.isLinux,
-      ) as bool;
+      StorageService.settings.get('startOnBoot', defaultValue: Platform.isLinux)
+          as bool;
 
   static Future<void> setStartOnBoot(bool value) async =>
       StorageService.settings.put('startOnBoot', value);
@@ -124,11 +112,17 @@ class SettingsStore {
   static Future<void> setDesktopBubblePosition(double x, double y) async =>
       StorageService.settings.put('desktopBubblePosition', {'x': x, 'y': y});
 
-  static bool getPushToTalk() =>
-      StorageService.settings.get('pushToTalk', defaultValue: true) as bool;
+  static bool getLinuxKeyboardAccess() =>
+      StorageService.settings.get('linuxKeyboardAccess', defaultValue: false)
+          as bool;
 
-  static Future<void> setPushToTalk(bool value) async =>
-      StorageService.settings.put('pushToTalk', value);
+  /// False until the user (or first-run detection) records a choice, which
+  /// lets startup tell "never chosen" apart from an explicit opt-out.
+  static bool hasLinuxKeyboardAccessPreference() =>
+      StorageService.settings.containsKey('linuxKeyboardAccess');
+
+  static Future<void> setLinuxKeyboardAccess(bool value) async =>
+      StorageService.settings.put('linuxKeyboardAccess', value);
 
   static bool getAutomaticProfileSwitching() =>
       StorageService.settings.get(

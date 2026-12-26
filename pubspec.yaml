@@ -55,3 +55,8 @@ flutter:
     - assets/icons/
     - assets/fonts/
     - tool/text_organizer.py
+
+  fonts:
+    - family: Figtree
+      fonts:
+        - asset: assets/fonts/Figtree[wght].ttf

@@ -92,7 +92,7 @@ Future<bool> _send([String method = 'toggle_dictation']) async {
     socket = await Socket.connect(
       InternetAddress.loopbackIPv4,
       port,
-      timeout: const Duration(seconds: 2),
+      timeout: const Duration(milliseconds: 250),
     );
     socket.write('${jsonEncode({'method': method})}\n');
     await socket.flush();

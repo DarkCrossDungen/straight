@@ -5,7 +5,7 @@ import 'colors.dart';
 class AppTheme {
   AppTheme._();
 
-  static const _fontSans = 'Segoe UI';
+  static const _fontSans = 'Figtree';
   static const _fontDisplay = 'Georgia';
   static const _fontMono = 'Cascadia Mono';
 

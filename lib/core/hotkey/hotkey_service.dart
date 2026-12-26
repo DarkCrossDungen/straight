@@ -17,23 +17,26 @@ class HotkeyService extends ChangeNotifier {
 
   HotKey get currentHotkey => _currentHotkey;
 
-  VoidCallback? _onHotkeyTriggered;
   VoidCallback? _onKeyDown;
   VoidCallback? _onKeyUp;
+  VoidCallback? _onEscape;
+  VoidCallback? _onControlEscape;
   HotKey? _registeredHotkey;
-  DateTime? _lastToggleAt;
+  final List<HotKey> _registeredControlHotkeys = [];
   String? _registrationError;
 
   String? get registrationError => _registrationError;
 
   void init({
-    VoidCallback? onHotkeyTriggered,
     VoidCallback? onKeyDown,
     VoidCallback? onKeyUp,
+    VoidCallback? onEscape,
+    VoidCallback? onControlEscape,
   }) {
-    _onHotkeyTriggered = onHotkeyTriggered;
     _onKeyDown = onKeyDown;
     _onKeyUp = onKeyUp;
+    _onEscape = onEscape;
+    _onControlEscape = onControlEscape;
   }
 
   HotKey _hotkeyFromStoredMap(Map hotkey) {
@@ -78,20 +81,31 @@ class HotkeyService extends ChangeNotifier {
     if (_registeredHotkey != null) return true;
 
     try {
-      final isPushToTalk = SettingsStore.getPushToTalk();
-      if (isPushToTalk) {
-        await hotKeyManager.register(
-          _currentHotkey,
-          keyDownHandler: (_) => _onKeyDown?.call(),
-          keyUpHandler: (_) => _onKeyUp?.call(),
-        );
-      } else {
-        await hotKeyManager.register(
-          _currentHotkey,
-          keyDownHandler: (_) => _triggerToggle(),
-        );
-      }
+      await hotKeyManager.register(
+        _currentHotkey,
+        keyDownHandler: (_) => _onKeyDown?.call(),
+        keyUpHandler: (_) => _onKeyUp?.call(),
+      );
       _registeredHotkey = _currentHotkey;
+      final escape = HotKey(key: LogicalKeyboardKey.escape);
+      final controlEscape = HotKey(
+        key: LogicalKeyboardKey.escape,
+        modifiers: [HotKeyModifier.control],
+      );
+      try {
+        await hotKeyManager.register(
+          escape,
+          keyDownHandler: (_) => _onEscape?.call(),
+        );
+        _registeredControlHotkeys.add(escape);
+        await hotKeyManager.register(
+          controlEscape,
+          keyDownHandler: (_) => _onControlEscape?.call(),
+        );
+        _registeredControlHotkeys.add(controlEscape);
+      } catch (error) {
+        debugPrint('Escape shortcut registration failed: $error');
+      }
       _registrationError = null;
       return true;
     } catch (e) {
@@ -103,29 +117,20 @@ class HotkeyService extends ChangeNotifier {
     }
   }
 
-  void _triggerToggle() {
-    // Windows can repeat WM_HOTKEY while the keys are still held. Without a
-    // short guard, one press can stop dictation and immediately start it again.
-    final now = DateTime.now();
-    if (_lastToggleAt != null &&
-        now.difference(_lastToggleAt!).inMilliseconds < 800) {
-      return;
-    }
-    _lastToggleAt = now;
-    _onHotkeyTriggered?.call();
-  }
-
   Future<void> stop() async {
-    final hotkey = _registeredHotkey;
-    if (hotkey == null) return;
-
-    try {
-      await hotKeyManager.unregister(hotkey);
-    } catch (e) {
-      debugPrint('Hotkey unregister failed: $e');
-    } finally {
-      _registeredHotkey = null;
+    final hotkeys = [
+      if (_registeredHotkey != null) _registeredHotkey!,
+      ..._registeredControlHotkeys,
+    ];
+    for (final hotkey in hotkeys) {
+      try {
+        await hotKeyManager.unregister(hotkey);
+      } catch (e) {
+        debugPrint('Hotkey unregister failed: $e');
+      }
     }
+    _registeredHotkey = null;
+    _registeredControlHotkeys.clear();
   }
 
   Future<bool> registerHotkey(HotKey hotkey) async {

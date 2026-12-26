@@ -39,31 +39,54 @@ typedef _InsertNative =
 class AtspiTextInjector implements TextInjectorPlatform {
   _Atspi? _api;
   String _targetApp = '';
+  bool _hasTypingTarget = true;
 
   /// Name of the app remembered by [captureFocus]; empty when nothing focused
   /// an editable object.
   String get targetApp => _targetApp;
 
+  /// True when a focused window exists somewhere outside Straight, which is
+  /// what key-event typing routes into. False means the user never clicked a
+  /// field.
+  @override
+  bool get hasTypingTarget => _hasTypingTarget;
+
   @override
   void captureFocus() {
     _targetApp = '';
+    _hasTypingTarget = true;
     final api = _open();
     if (api == null) return;
     final desktop = api.getDesktop(0);
+    var focusedWindow = false;
     for (var i = 0; i < api.childCount(desktop, nullptr); i++) {
       final app = api.childAt(desktop, i, nullptr);
       if (app.address == 0) continue;
       final appName = api.name(app, nullptr);
       if (_isOwnApp(appName)) continue;
       api.wake(app);
-      // Only remember an app that currently reports a focused editable: an app
-      // remembered from the desktop listing could be anything, and typing into
-      // the wrong window is worse than falling back to key events.
-      if (api.findFocused(appName, desktop).address != 0) {
+      // The scan runs to the end even after an editable is found: "some window
+      // has focus" is a separate fact and later apps can be the focused one.
+      if (!focusedWindow && _hasFocusedNode(api, app)) focusedWindow = true;
+      if (_targetApp.isEmpty &&
+          api.findFocused(appName, desktop).address != 0) {
         _targetApp = appName;
-        return;
       }
     }
+    _hasTypingTarget = focusedWindow;
+  }
+
+  /// Focus can sit on the application object itself or on one of its windows,
+  /// depending on the toolkit, so both are checked.
+  bool _hasFocusedNode(_Atspi api, Pointer<Void> node) {
+    if (api.isFocused(node)) return true;
+    final children = api.childCount(node, nullptr);
+    for (var i = 0; i < children && i < _maxChildren; i++) {
+      final child = api.childAt(node, i, nullptr);
+      if (child.address == 0) continue;
+      if (api.isFocused(child)) return true;
+    }
+    return false;
   }
 
   @override
@@ -245,6 +268,10 @@ class _Atspi {
     final states = stateSet(node);
     return states.address != 0 && hasState(states, _stateEditable) != 0;
   }
+
+  /// Public wrapper so the injector can ask about focus without reaching into
+  /// the search walk.
+  bool isFocused(Pointer<Void> node) => _isFocused(node);
 
   bool _isFocused(Pointer<Void> node) {
     final states = stateSet(node);

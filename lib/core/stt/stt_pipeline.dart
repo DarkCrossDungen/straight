@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:typed_data';
 import 'package:flutter/foundation.dart';
 import 'package:record/record.dart';
 import '../audio/vad.dart';
@@ -12,10 +13,10 @@ class SttPipeline {
   SttEngineWorker? _engine;
   Future<void>? _starting;
   Future<void>? _stopping;
+  Future<void>? _cancelling;
+  Future<void>? _engineProcessing;
 
   StreamSubscription<Uint8List>? _subscription;
-  Future<void>? _primingMicrophone;
-  bool _microphonePrimed = false;
   List<int> _buffer = [];
   bool _initialized = false;
   bool _isProcessing = false;
@@ -23,11 +24,15 @@ class SttPipeline {
   int _lastSpeechTimestamp = 0;
   bool _heardSpeechInBuffer = false;
   bool _captureRequested = false;
+  bool _cancelled = false;
+  bool _pendingTranscription = false;
+  int _captureGeneration = 0;
   double _peakClipping = 0;
 
   SttPipelineState _state = SttPipelineState.idle;
   SttPipelineState get state => _state;
   bool get isInitialized => _initialized;
+  bool get isWaitingForModel => _pendingTranscription;
   int get lastPauseDurationMs => _lastSpeechTimestamp == 0
       ? 0
       : DateTime.now().millisecondsSinceEpoch - _lastSpeechTimestamp;
@@ -54,50 +59,18 @@ class SttPipeline {
   void Function()? onNoSpeech;
   void Function(Object error)? onError;
 
-  Future<void> prepareMicrophone() async {
-    if (_microphonePrimed) return;
-    final inFlight = _primingMicrophone;
-    if (inFlight != null) return inFlight;
-
-    _primingMicrophone = _primeMicrophone();
-    try {
-      await _primingMicrophone;
-    } catch (_) {
-      // Permission failures are surfaced when dictation actually starts.
-    } finally {
-      _primingMicrophone = null;
-    }
-  }
-
-  Future<void> _primeMicrophone() async {
-    if (_starting != null) await _starting;
-    if (_captureRequested) return;
-    final hasPermission = await _recorder.hasPermission();
-    if (!hasPermission) throw StateError('Microphone permission denied');
-
-    final stream = await _recorder.startStream(
-      const RecordConfig(
-        encoder: AudioEncoder.pcm16bits,
-        numChannels: 1,
-        sampleRate: 16000,
-      ),
-    );
-    if (_captureRequested) {
-      final capture = stream.listen(_onAudioChunk);
-      _subscription = capture;
-      return;
-    }
-    final subscription = stream.listen((_) {});
-    await Future<void>.delayed(const Duration(milliseconds: 80));
-    await subscription.cancel();
-    await _recorder.stop();
-    _microphonePrimed = true;
-  }
-
   Future<void> init(String modelPath) async {
     if (_initialized) await unloadModel();
     _engine = await SttEngineWorker.start(modelPath);
     _initialized = true;
+    if (_pendingTranscription) {
+      _pendingTranscription = false;
+      _setState(SttPipelineState.processing);
+      await _flushBuffer();
+      if (_state == SttPipelineState.processing) {
+        _setState(SttPipelineState.idle);
+      }
+    }
   }
 
   Future<void> setVocabulary(List<String> terms) async {
@@ -113,14 +86,52 @@ class SttPipeline {
     _initialized = false;
   }
 
+  Future<void> cancel() {
+    final existing = _cancelling;
+    if (existing != null) return existing;
+    final cancelling = _cancelCapture();
+    _cancelling = cancelling;
+    return cancelling.whenComplete(() {
+      if (identical(_cancelling, cancelling)) _cancelling = null;
+    });
+  }
+
+  Future<void> _cancelCapture() async {
+    _cancelled = true;
+    _captureRequested = false;
+    _stopRequested = true;
+    _pendingTranscription = false;
+    _captureGeneration++;
+    try {
+      final starting = _starting;
+      if (starting != null) await starting;
+      await _subscription?.cancel();
+      _subscription = null;
+      await _recorder.stop();
+      final processing = _engineProcessing;
+      if (processing != null) await processing;
+    } finally {
+      if (!_pendingTranscription) {
+        _buffer = [];
+        _heardSpeechInBuffer = false;
+      }
+      _stopRequested = false;
+      _isProcessing = false;
+      _setState(SttPipelineState.idle);
+    }
+  }
+
   Future<void> start() async {
+    final cancelling = _cancelling;
+    if (cancelling != null) await cancelling;
     final stopping = _stopping;
     if (stopping != null) await stopping;
-    if (!_initialized || _isProcessing || _starting != null) return;
+    if (_isProcessing || _starting != null) return;
 
     _captureRequested = true;
+    _cancelled = false;
+    _captureGeneration++;
     _stopRequested = false;
-    _setState(SttPipelineState.listening);
     _buffer = [];
     _vad.reset();
     _isProcessing = false;
@@ -128,9 +139,11 @@ class SttPipeline {
     _lastSpeechTimestamp = 0;
     _peakClipping = 0;
 
-    final priming = _primingMicrophone;
-    if (priming != null) await priming;
-    if (!_captureRequested || _subscription != null) return;
+    if (!_captureRequested) return;
+    if (_subscription != null) {
+      _setState(SttPipelineState.listening);
+      return;
+    }
 
     final starting = _openRecorder();
     _starting = starting;
@@ -167,6 +180,7 @@ class SttPipeline {
           onError?.call(error);
         },
       );
+      _setState(SttPipelineState.listening);
     } catch (error) {
       _captureRequested = false;
       _stopRequested = true;
@@ -196,30 +210,36 @@ class SttPipeline {
   }
 
   Future<void> _flushBuffer() async {
-    if (_buffer.isEmpty ||
-        !_heardSpeechInBuffer ||
-        _isProcessing ||
-        _engine == null) {
+    if (_buffer.isEmpty || !_heardSpeechInBuffer || _isProcessing) return;
+    if (_engine == null) {
+      _pendingTranscription = true;
+      _setState(SttPipelineState.listening);
       return;
     }
-    final samples = List<int>.from(_buffer);
+    final generation = _captureGeneration;
+    // A typed list keeps the hand-off to the worker isolate cheap: it is moved
+    // with TransferableTypedData instead of being copied sample by sample.
+    final samples = Uint16List.fromList(_buffer);
     _buffer.clear();
     _vad.reset();
     _heardSpeechInBuffer = false;
     _isProcessing = true;
     _setState(SttPipelineState.processing);
 
+    final inference = _engine!.transcribe(samples);
+    final inferenceDone = inference.then<void>((_) {}, onError: (Object _) {});
+    _engineProcessing = inferenceDone;
+    String? text;
     try {
-      final text = cleanTranscriptionForDictation(
-        await _engine!.transcribe(samples),
-      );
-      if (text != null) {
-        await onResult?.call(text);
-      }
-    } catch (e) {
-      onError?.call(e);
+      text = cleanTranscriptionForDictation(await inference);
+    } catch (error) {
+      if (!_cancelled && generation == _captureGeneration) onError?.call(error);
     } finally {
+      if (identical(_engineProcessing, inferenceDone)) _engineProcessing = null;
       _isProcessing = false;
+    }
+    if (text != null && !_cancelled && generation == _captureGeneration) {
+      await onResult?.call(text);
     }
   }
 
@@ -239,8 +259,6 @@ class SttPipeline {
     try {
       final starting = _starting;
       if (starting != null) await starting;
-      final priming = _primingMicrophone;
-      if (priming != null) await priming;
 
       await _subscription?.cancel();
       _subscription = null;
@@ -258,7 +276,11 @@ class SttPipeline {
       _isProcessing = false;
       _captureRequested = false;
       _stopRequested = false;
-      _setState(SttPipelineState.idle);
+      _setState(
+        _pendingTranscription
+            ? SttPipelineState.processing
+            : SttPipelineState.idle,
+      );
     }
   }
 

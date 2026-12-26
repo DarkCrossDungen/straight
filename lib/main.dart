@@ -23,8 +23,10 @@ void main(List<String> args) async {
   if (args.contains('--toggle')) {
     final delivered = await sendToggleRequest(startIfMissing: true);
     if (!delivered) {
-      stderr.writeln('Straight could not be reached or started. Shortcut port '
-          'file: ${bubbleControlFile.path}');
+      stderr.writeln(
+        'Straight could not be reached or started. Shortcut port '
+        'file: ${bubbleControlFile.path}',
+      );
     }
     exit(delivered ? 0 : 1);
   }
@@ -57,7 +59,7 @@ void main(List<String> args) async {
     return;
   }
 
-  await hotKeyManager.unregisterAll();
+  if (!Platform.isLinux) await hotKeyManager.unregisterAll();
 
   // Double-clicking the icon while Straight is already running must bring the
   // existing window up, not start a second instance that dies on the Hive lock.
@@ -117,11 +119,6 @@ void main(List<String> args) async {
   windowManager.addListener(_MainWindowListener());
 
   StartupService.initialize();
-  if (SettingsStore.getStartOnBoot()) {
-    await StartupService.setEnabled(true);
-  }
-
-  await DesktopShortcutService.ensureCommandCurrent();
 
   runApp(const StraightApp());
   WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -138,17 +135,14 @@ Future<void> _openBoxes() async {
 }
 
 Future<void> _startBackgroundServices(List<String> args) async {
-  await DesktopBubbleService.instance.initialize(
-    coordinator: coordinator,
-    launchedAtLogin: args.contains('--launch-at-login'),
-  );
-  try {
-    await coordinator.bootstrap();
-  } finally {
-    // Even a failed bootstrap must publish the port, otherwise every shortcut
-    // press would spawn another instance trying to replace a silent one.
-    await DesktopBubbleService.instance.markReady();
+  await DesktopBubbleService.instance.initialize(coordinator: coordinator);
+  await coordinator.init();
+  await DesktopBubbleService.instance.markReady();
+  if (SettingsStore.getStartOnBoot()) {
+    unawaited(StartupService.setEnabled(true));
   }
+  unawaited(DesktopShortcutService.ensureCommandCurrent());
+  coordinator.loadModelsInBackground();
 }
 
 class _MainWindowListener extends WindowListener {

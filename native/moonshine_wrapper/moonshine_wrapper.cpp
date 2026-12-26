@@ -25,6 +25,7 @@
 #define MOONSHINE_WRAPPER_API __attribute__((visibility("default")))
 #endif
 
+#include <cctype>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -70,6 +71,43 @@ std::string join_lines(const transcript_t* transcript) {
   return output.str();
 }
 
+std::string lowercase(const std::string& value) {
+  std::string lowered = value;
+  for (char& character : lowered) {
+    character = static_cast<char>(std::tolower(static_cast<unsigned char>(character)));
+  }
+  return lowered;
+}
+
+// The model directory is the only signal about which architecture to ask for,
+// because the Dart caller picks the directory by model id.
+uint32_t arch_for_model_path(const std::string& model_path) {
+  const std::string lowered = lowercase(model_path);
+  if (lowered.find("tiny-streaming") != std::string::npos) {
+    return MOONSHINE_MODEL_ARCH_TINY_STREAMING;
+  }
+  if (lowered.find("medium-streaming") != std::string::npos) {
+    return MOONSHINE_MODEL_ARCH_MEDIUM_STREAMING;
+  }
+  if (lowered.find("small-streaming") != std::string::npos) {
+    return MOONSHINE_MODEL_ARCH_SMALL_STREAMING;
+  }
+  if (lowered.find("base-streaming") != std::string::npos) {
+    return MOONSHINE_MODEL_ARCH_BASE_STREAMING;
+  }
+  if (lowered.find("tiny") != std::string::npos) {
+    return MOONSHINE_MODEL_ARCH_TINY;
+  }
+  return MOONSHINE_MODEL_ARCH_SMALL_STREAMING;
+}
+
+char* copy_text(const std::string& text) {
+  char* copy = static_cast<char*>(std::malloc(text.size() + 1));
+  if (copy == nullptr) return nullptr;
+  std::memcpy(copy, text.c_str(), text.size() + 1);
+  return copy;
+}
+
 }  // namespace
 
 extern "C" {
@@ -85,7 +123,7 @@ MOONSHINE_WRAPPER_API void* moonshine_wrapper_init(const char* model_path) {
 
   const int32_t handle = moonshine_load_transcriber_from_files(
       model_path,
-      MOONSHINE_MODEL_ARCH_SMALL_STREAMING,
+      arch_for_model_path(model_path),
       nullptr,
       0,
       MOONSHINE_HEADER_VERSION);
@@ -170,12 +208,127 @@ MOONSHINE_WRAPPER_API char* moonshine_wrapper_transcribe(
     // Text was produced successfully; still return it.
   }
 
-  char* copy = static_cast<char*>(std::malloc(text.size() + 1));
+  char* copy = copy_text(text);
   if (copy == nullptr) {
     set_error("Unable to allocate Moonshine result");
     return nullptr;
   }
-  std::memcpy(copy, text.c_str(), text.size() + 1);
+  return copy;
+}
+
+/* ---------------------------- STREAMING API ----------------------------- */
+
+// Starts one utterance stream. Returns the stream handle, or a negative
+// Moonshine error code on failure.
+MOONSHINE_WRAPPER_API int32_t moonshine_wrapper_stream_begin(void* context) {
+  std::lock_guard<std::mutex> lock(g_mutex);
+  g_last_error.clear();
+
+  if (context == nullptr) {
+    set_error("Moonshine stream begin received no context");
+    return MOONSHINE_ERROR_INVALID_ARGUMENT;
+  }
+
+  const int32_t transcriber = unwrap_handle(context);
+  const int32_t stream = moonshine_create_stream(transcriber, 0);
+  if (stream < 0) {
+    set_error(error_text(stream));
+    return stream;
+  }
+
+  const int32_t error = moonshine_start_stream(transcriber, stream);
+  if (error != MOONSHINE_ERROR_NONE) {
+    set_error(error_text(error));
+    moonshine_free_stream(transcriber, stream);
+    return error;
+  }
+  return stream;
+}
+
+// Appends microphone audio to an open stream. Cheap by design: the library
+// queues it without running inference, so this is safe to call per chunk.
+MOONSHINE_WRAPPER_API int32_t moonshine_wrapper_stream_feed(
+    void* context,
+    int32_t stream,
+    const float* samples,
+    int32_t sample_count) {
+  std::lock_guard<std::mutex> lock(g_mutex);
+  g_last_error.clear();
+
+  if (context == nullptr || samples == nullptr || sample_count <= 0) {
+    set_error("Moonshine stream feed received invalid audio data");
+    return MOONSHINE_ERROR_INVALID_ARGUMENT;
+  }
+
+  const int32_t error = moonshine_transcribe_add_audio_to_stream(
+      unwrap_handle(context), stream, samples,
+      static_cast<uint64_t>(sample_count), 16000, 0);
+  if (error != MOONSHINE_ERROR_NONE) {
+    set_error(error_text(error));
+  }
+  return error;
+}
+
+// Returns the transcript so far, or nullptr when a call fails.
+MOONSHINE_WRAPPER_API char* moonshine_wrapper_stream_partial(
+    void* context,
+    int32_t stream) {
+  std::lock_guard<std::mutex> lock(g_mutex);
+  g_last_error.clear();
+
+  if (context == nullptr) {
+    set_error("Moonshine stream partial received no context");
+    return nullptr;
+  }
+
+  transcript_t* transcript = nullptr;
+  const int32_t error = moonshine_transcribe_stream(
+      unwrap_handle(context), stream, MOONSHINE_FLAG_FORCE_UPDATE, &transcript);
+  if (error != MOONSHINE_ERROR_NONE || transcript == nullptr) {
+    set_error(error_text(error));
+    return nullptr;
+  }
+  return copy_text(join_lines(transcript));
+}
+
+// Finalizes the utterance, drains the remaining audio, and releases the
+// stream. This is the release-to-stop handoff: it returns the full text.
+MOONSHINE_WRAPPER_API char* moonshine_wrapper_stream_finish(
+    void* context,
+    int32_t stream) {
+  std::lock_guard<std::mutex> lock(g_mutex);
+  g_last_error.clear();
+
+  if (context == nullptr) {
+    set_error("Moonshine stream finish received no context");
+    return nullptr;
+  }
+
+  const int32_t transcriber = unwrap_handle(context);
+  const int32_t stop_error = moonshine_stop_stream(transcriber, stream);
+  if (stop_error != MOONSHINE_ERROR_NONE) {
+    set_error(error_text(stop_error));
+    moonshine_free_stream(transcriber, stream);
+    return nullptr;
+  }
+
+  transcript_t* transcript = nullptr;
+  const int32_t drain_error = moonshine_transcribe_stream(
+      transcriber, stream, MOONSHINE_FLAG_FORCE_UPDATE, &transcript);
+  if (drain_error != MOONSHINE_ERROR_NONE || transcript == nullptr) {
+    set_error(error_text(drain_error));
+    moonshine_free_stream(transcriber, stream);
+    return nullptr;
+  }
+
+  const std::string text = join_lines(transcript);
+  moonshine_free_stream(transcriber, stream);
+
+  char* copy = copy_text(text);
+  if (copy == nullptr) {
+    set_error("Unable to allocate Moonshine result");
+    return nullptr;
+  }
   return copy;
 }
 

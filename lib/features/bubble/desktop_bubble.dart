@@ -64,7 +64,14 @@ Future<Rect> _visibleBounds() async {
   return origin & size;
 }
 
-enum _BubblePhase { idle, listening, processing, copyFallback, notice }
+enum _BubblePhase {
+  idle,
+  starting,
+  listening,
+  processing,
+  copyFallback,
+  notice,
+}
 
 class _BubbleChrome {
   // The native host stays at the largest visual size from startup. Windows
@@ -72,8 +79,8 @@ class _BubbleChrome {
   // small pill and a transcript card during dictation.
   static const windowSize = Size(420, 148);
   static const idleVisualSize = Size(44, 8);
-  static const listeningVisualSize = Size(72, 30);
-  static const processingVisualSize = Size(52, 9);
+  static const listeningVisualSize = Size(84, 36);
+  static const processingVisualSize = Size(60, 14);
   static const edgeGap = 16.0;
 
   // At rest the chip is a slim glass capsule; after 5 idle seconds it thins to
@@ -109,6 +116,7 @@ class _DesktopBubbleApp extends StatelessWidget {
       theme: ThemeData(
         colorScheme: ColorScheme.fromSeed(seedColor: _BubbleChrome.accent),
         useMaterial3: true,
+        fontFamily: 'Figtree',
       ),
       home: _DesktopBubble(port: port),
     );
@@ -147,7 +155,7 @@ class _DesktopBubbleState extends State<_DesktopBubble>
       duration: const Duration(milliseconds: 1180),
     )..repeat();
     _copyCountdown =
-        AnimationController(vsync: this, duration: const Duration(seconds: 8))
+        AnimationController(vsync: this, duration: const Duration(seconds: 5))
           ..addStatusListener((status) {
             if (status == AnimationStatus.completed) {
               unawaited(_dismissCopy());
@@ -183,6 +191,7 @@ class _DesktopBubbleState extends State<_DesktopBubble>
               case 'state':
                 final value = data['value'] as String? ?? 'idle';
                 _setPhase(switch (value) {
+                  'starting' => _BubblePhase.starting,
                   'listening' => _BubblePhase.listening,
                   'processing' => _BubblePhase.processing,
                   _ => _BubblePhase.idle,
@@ -195,7 +204,8 @@ class _DesktopBubbleState extends State<_DesktopBubble>
                 if (text != null && text.trim().isNotEmpty) _showNotice(text);
               case 'level':
                 final value = (data['value'] as num?)?.toDouble();
-                if (value != null && mounted &&
+                if (value != null &&
+                    mounted &&
                     _phase == _BubblePhase.listening) {
                   _cancelShrink();
                   setState(() => _speechLevel = value.clamp(0, 1).toDouble());
@@ -270,6 +280,7 @@ class _DesktopBubbleState extends State<_DesktopBubble>
             _shrunk
                 ? _BubbleChrome.linuxShrunkSize
                 : _BubbleChrome.linuxIdleSize,
+          _BubblePhase.starting => _BubbleChrome.linuxListeningSize,
           _BubblePhase.listening => _BubbleChrome.linuxListeningSize,
           _BubblePhase.processing => _BubbleChrome.linuxProcessingSize,
           _BubblePhase.copyFallback => _BubbleChrome.linuxCopySize,
@@ -277,6 +288,7 @@ class _DesktopBubbleState extends State<_DesktopBubble>
         }
       : switch (_phase) {
           _BubblePhase.idle => _BubbleChrome.idleVisualSize,
+          _BubblePhase.starting => _BubbleChrome.listeningVisualSize,
           _BubblePhase.listening => _BubbleChrome.listeningVisualSize,
           _BubblePhase.processing => _BubbleChrome.processingVisualSize,
           _BubblePhase.copyFallback => _BubbleChrome.windowSize,
@@ -391,6 +403,7 @@ class _DesktopBubbleState extends State<_DesktopBubble>
             animation: _motion,
             builder: (context, _) => switch (_phase) {
               _BubblePhase.idle => _idle(),
+              _BubblePhase.starting => _starting(),
               _BubblePhase.listening => _listening(),
               _BubblePhase.processing => _processing(),
               _BubblePhase.copyFallback => _copyCard(),
@@ -419,6 +432,7 @@ class _DesktopBubbleState extends State<_DesktopBubble>
         maxLines: 3,
         overflow: TextOverflow.ellipsis,
         style: const TextStyle(
+          fontFamily: 'Figtree',
           color: Color(0xFFE3E3E3),
           fontSize: 12.5,
           height: 1.25,
@@ -471,14 +485,29 @@ class _DesktopBubbleState extends State<_DesktopBubble>
 
   Widget _idle() => _pill(size: _visualSize, glass: true);
 
+  Widget _starting() {
+    return _pill(
+      size: _visualSize,
+      surface: _BubbleChrome.activeSurface,
+      child: _wave(
+        width: Platform.isLinux ? 44 : 36,
+        height: Platform.isLinux ? 22 : 14,
+        count: 3,
+        range: 0.8,
+        mode: _WaveMode.starting,
+        color: _BubbleChrome.accent,
+      ),
+    );
+  }
+
   Widget _listening() {
     return _pill(
       size: _visualSize,
       surface: _BubbleChrome.activeSurface,
       child: _wave(
-        width: Platform.isLinux ? 80 : 50,
-        height: Platform.isLinux ? 24 : 13,
-        count: Platform.isLinux ? 17 : 13,
+        width: Platform.isLinux ? 80 : 54,
+        height: Platform.isLinux ? 24 : 14,
+        count: Platform.isLinux ? 9 : 7,
         range: 0.78,
         speechLevel: _speechLevel,
         mode: _WaveMode.speech,
@@ -508,6 +537,7 @@ class _DesktopBubbleState extends State<_DesktopBubble>
     required _WaveMode mode,
     double opacity = 1,
     double speechLevel = 0,
+    Color? color,
   }) {
     return SizedBox(
       width: width,
@@ -515,7 +545,7 @@ class _DesktopBubbleState extends State<_DesktopBubble>
       child: CustomPaint(
         painter: WaveformPainter(
           amplitudes: _amplitudes(count, range, mode, speechLevel),
-          color: Colors.white.withValues(alpha: opacity),
+          color: (color ?? Colors.white).withValues(alpha: opacity),
         ),
       ),
     );
@@ -559,8 +589,9 @@ class _DesktopBubbleState extends State<_DesktopBubble>
                   const SizedBox(width: 9),
                   const Expanded(
                     child: Text(
-                      'Select a text box first, then dictate',
+                      'No text field focused',
                       style: TextStyle(
+                        fontFamily: 'Figtree',
                         color: Colors.white70,
                         fontSize: 12,
                         fontWeight: FontWeight.w500,
@@ -576,6 +607,7 @@ class _DesktopBubbleState extends State<_DesktopBubble>
                         color: Colors.white,
                         size: 16,
                       ),
+                      tooltip: 'Dismiss (Esc)',
                       style: IconButton.styleFrom(
                         backgroundColor: Colors.white.withValues(alpha: 0.10),
                         padding: EdgeInsets.zero,
@@ -592,6 +624,7 @@ class _DesktopBubbleState extends State<_DesktopBubble>
                   maxLines: 3,
                   overflow: TextOverflow.ellipsis,
                   style: const TextStyle(
+                    fontFamily: 'Figtree',
                     color: Color(0xFFE3E3E3),
                     fontSize: 15,
                     height: 1.28,
@@ -626,6 +659,7 @@ class _DesktopBubbleState extends State<_DesktopBubble>
                       _copyConfirmed ? 'Copied' : 'Copy',
                       key: ValueKey(_copyConfirmed),
                       style: const TextStyle(
+                        fontFamily: 'Figtree',
                         fontSize: 14,
                         fontWeight: FontWeight.w600,
                       ),
@@ -655,7 +689,7 @@ class _DesktopBubbleState extends State<_DesktopBubble>
     // word ends read as a glitch rather than as somebody speaking.
     _level += (wanted - _level) * (wanted > _level ? 0.42 : 0.14);
     final t = _motion.value * math.pi * 2;
-    final voice = 0.16 + _level * 1.2;
+    final voice = 0.22 + _level * 1.35;
     return List<double>.generate(count, (index) {
       // Mirrored about the centre bar, the way a level meter actually sits.
       final mirrored = math.min(index, count - 1 - index);
@@ -663,15 +697,16 @@ class _DesktopBubbleState extends State<_DesktopBubble>
       final drift = math.sin(t * 1.3 + mirrored * 0.55) * 0.5 + 0.5;
       return switch (mode) {
         _WaveMode.idle => 0.16 + drift * range,
+        _WaveMode.starting =>
+          0.38 + math.sin(t * 2.2 + index * 1.1).abs() * 0.55,
         _WaveMode.speech =>
-          // Flat at rest; bars only rise when the VAD reports speech level.
           _level <= 0.02
-              ? 0.0
-              : voice * (0.32 + centerBias * 0.68) * (0.5 + drift * 0.5),
+              ? (0.18 + centerBias * 0.26) * (0.85 + drift * 0.15)
+              : (voice * (0.34 + centerBias * 0.66) * (0.55 + drift * 0.45)).clamp(0.20, 1.0),
         _WaveMode.processing => 0.16 + drift * range + centerBias * 0.05,
       };
     });
   }
 }
 
-enum _WaveMode { idle, speech, processing }
+enum _WaveMode { idle, starting, speech, processing }

@@ -9,7 +9,9 @@ void main() {
   late Directory temporaryData;
 
   setUp(() async {
-    temporaryData = await Directory.systemTemp.createTemp('straight-organizer-');
+    temporaryData = await Directory.systemTemp.createTemp(
+      'straight-organizer-',
+    );
     useDataDir(temporaryData);
   });
 

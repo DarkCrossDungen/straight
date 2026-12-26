@@ -7,6 +7,7 @@ import 'package:straight/features/bubble/desktop_bubble_service.dart';
 import 'package:straight/features/settings/hotkey_capture_tile.dart';
 import 'package:straight/features/settings/model_selector.dart';
 import 'package:straight/shared/theme/colors.dart';
+import 'package:straight/core/app_context.dart';
 import 'package:straight/shared/widgets/app_surface.dart';
 
 class SettingsPage extends StatefulWidget {
@@ -19,16 +20,16 @@ class SettingsPage extends StatefulWidget {
 class _SettingsPageState extends State<SettingsPage> {
   bool _isDark = true;
   bool _startOnBoot = false;
-  bool _pushToTalk = false;
   bool _desktopBubble = true;
+  bool _linuxKeyboardAccess = false;
 
   @override
   void initState() {
     super.initState();
     _isDark = SettingsStore.getThemeMode() == 'dark';
     _startOnBoot = SettingsStore.getStartOnBoot();
-    _pushToTalk = SettingsStore.getPushToTalk();
     _desktopBubble = SettingsStore.getDesktopBubbleEnabled();
+    _linuxKeyboardAccess = SettingsStore.getLinuxKeyboardAccess();
   }
 
   @override
@@ -174,18 +175,34 @@ class _SettingsPageState extends State<SettingsPage> {
               },
             ),
           ],
-          // A desktop-registered shortcut only reports the press, so holding
-          // the key to record is impossible on Wayland.
-          if (!Platform.isLinux) ...[
+          const Divider(),
+          ListTile(
+            leading: const Icon(Icons.keyboard_voice, size: 20),
+            title: const Text('Hotkey gestures'),
+            subtitle: Text(
+              Platform.isLinux && !_linuxKeyboardAccess
+                  ? 'Enable Linux keyboard access for hold-to-talk and Escape. Without it, the desktop shortcut toggles recording.'
+                  : 'Hold to dictate and release to finish. Tap twice quickly for hands-free recording; press again to finish. Escape cancels.',
+            ),
+          ),
+          if (Platform.isLinux) ...[
             const Divider(),
             _switchRow(
-              icon: Icons.keyboard_voice,
-              title: 'Push to talk',
-              subtitle: 'Hold the hotkey to record',
-              value: _pushToTalk,
+              icon: Icons.keyboard,
+              title: 'Linux hold-to-talk access',
+              subtitle: _linuxKeyboardAccess
+                  ? 'Reads hotkey press/release and Escape locally'
+                  : 'Required for hold-to-talk and Escape on Wayland; the desktop shortcut toggles recording',
+              value: _linuxKeyboardAccess,
               onChanged: (value) async {
-                setState(() => _pushToTalk = value);
-                await SettingsStore.setPushToTalk(value);
+                if (value) {
+                  await coordinator.enableLinuxKeyboardAccess();
+                  final enabled = SettingsStore.getLinuxKeyboardAccess();
+                  if (mounted) setState(() => _linuxKeyboardAccess = enabled);
+                } else {
+                  await coordinator.disableLinuxKeyboardAccess();
+                  if (mounted) setState(() => _linuxKeyboardAccess = false);
+                }
               },
             ),
           ],

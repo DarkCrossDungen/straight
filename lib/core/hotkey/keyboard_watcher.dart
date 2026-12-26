@@ -14,27 +14,35 @@ import 'package:ffi/ffi.dart';
 /// hold-to-record is possible only with read access to /dev/input, which
 /// `InputAccess` grants once per machine.
 class KeyboardWatcher {
-  KeyboardWatcher._(this._isolate, this._receiver, this._control) {
-    _receiver.listen((message) {
+  KeyboardWatcher._(
+    this._isolate,
+    this._receiver,
+    this._messages,
+    this._control,
+  ) {
+    _messages.listen((message) {
       if (message is! List<int> || _events.isClosed) return;
-      _events.add(KeyboardEvent(message[0] == 1, message[1]));
+      _events.add(KeyboardEvent.fromMessage(message));
     });
   }
 
   final Isolate _isolate;
   final ReceivePort _receiver;
+  final Stream<dynamic> _messages;
   final SendPort _control;
   final StreamController<KeyboardEvent> _events =
       StreamController<KeyboardEvent>.broadcast();
+  bool _watchingEscape = false;
 
   Stream<KeyboardEvent> get events => _events.stream;
 
   /// Starts a reader, or returns null when no event device can be opened.
   static Future<KeyboardWatcher?> start(HotkeySpec spec) async {
     final receiver = ReceivePort();
+    final messages = receiver.asBroadcastStream();
     final controlPort = Completer<SendPort?>();
     Isolate? isolate;
-    receiver.listen((message) {
+    messages.listen((message) {
       if (message is SendPort) {
         if (!controlPort.isCompleted) controlPort.complete(message);
       } else if (message == null && !controlPort.isCompleted) {
@@ -43,11 +51,10 @@ class KeyboardWatcher {
     });
 
     try {
-      isolate = await Isolate.spawn(
-        _readKeyboard,
-        (receiver.sendPort, spec.encode()),
-        errorsAreFatal: false,
-      );
+      isolate = await Isolate.spawn(_readKeyboard, (
+        receiver.sendPort,
+        spec.encode(),
+      ), errorsAreFatal: false);
       final announced = await controlPort.future.timeout(
         const Duration(seconds: 3),
       );
@@ -56,7 +63,7 @@ class KeyboardWatcher {
         isolate.kill(priority: Isolate.immediate);
         return null;
       }
-      return KeyboardWatcher._(isolate, receiver, announced);
+      return KeyboardWatcher._(isolate, receiver, messages, announced);
     } catch (_) {
       receiver.close();
       isolate?.kill(priority: Isolate.immediate);
@@ -67,6 +74,18 @@ class KeyboardWatcher {
   /// Retargets the reader; the combination is matched inside the reader thread,
   /// so only a finished press or release reaches the app.
   void updateSpec(HotkeySpec spec) => _control.send(spec.encode());
+
+  void unwatchEscape() {
+    if (!_watchingEscape) return;
+    _watchingEscape = false;
+    _control.send(const [-3]);
+  }
+
+  void watchEscape() {
+    if (_watchingEscape) return;
+    _watchingEscape = true;
+    _control.send(const [-2]);
+  }
 
   Future<void> dispose() async {
     _control.send(const [-1]);
@@ -79,11 +98,52 @@ class KeyboardWatcher {
 const _eventBytes = 24;
 const _batchEvents = 64;
 
-class KeyboardEvent {
-  const KeyboardEvent(this.isDown, this.keyCode);
+class HotkeyTransitionTracker {
+  final Set<int> _held = {};
+  bool _isDown = false;
 
+  bool get controlPressed => _held.contains(29) || _held.contains(97);
+
+  bool? update({
+    required int code,
+    required int value,
+    required int target,
+    required List<List<int>> modifierGroups,
+  }) {
+    if (value == 0) {
+      _held.remove(code);
+    } else {
+      _held.add(code);
+    }
+
+    final isDown =
+        _held.contains(target) &&
+        modifierGroups.every((group) => group.any(_held.contains));
+    if (isDown == _isDown) return null;
+    _isDown = isDown;
+    return isDown;
+  }
+}
+
+class KeyboardEvent {
+  const KeyboardEvent({
+    required this.isHotkey,
+    required this.isDown,
+    required this.keyCode,
+    required this.controlPressed,
+  });
+
+  factory KeyboardEvent.fromMessage(List<int> message) => KeyboardEvent(
+    isHotkey: message[0] == 1,
+    isDown: message[1] == 1,
+    keyCode: message[2],
+    controlPressed: message[3] == 1,
+  );
+
+  final bool isHotkey;
   final bool isDown;
   final int keyCode;
+  final bool controlPressed;
 }
 
 /// The combination the reader watches for, expressed as evdev key codes.
@@ -147,30 +207,56 @@ int evdevKeyCode(String label) {
 
 /// A-Z in order, from linux/input-event-codes.h.
 const _alphabet = [
-  30, 48, 46, 32, 18, 33, 34, 35, 23, 36, 37, 38, 50,
-  49, 24, 25, 16, 19, 31, 20, 22, 47, 17, 45, 21, 44,
+  30,
+  48,
+  46,
+  32,
+  18,
+  33,
+  34,
+  35,
+  23,
+  36,
+  37,
+  38,
+  50,
+  49,
+  24,
+  25,
+  16,
+  19,
+  31,
+  20,
+  22,
+  47,
+  17,
+  45,
+  21,
+  44,
 ];
 
-void _readKeyboard((SendPort, List<int>) bootstrap) {
+Future<void> _readKeyboard((SendPort, List<int>) bootstrap) async {
   final (toApp, encodedSpec) = bootstrap;
   final fromApp = ReceivePort();
   final libc = DynamicLibrary.process();
-  final open = libc.lookupFunction<
-    Int32 Function(Pointer<Utf8>, Int32),
-    int Function(Pointer<Utf8>, int)
-  >('open');
-  final read = libc.lookupFunction<
-    IntPtr Function(Int32, Pointer<Uint8>, IntPtr),
-    int Function(int, Pointer<Uint8>, int)
-  >('read');
-  final close = libc.lookupFunction<
-    Int32 Function(Int32),
-    int Function(int)
-  >('close');
-  final nanosleep = libc.lookupFunction<
-    Int32 Function(Pointer<Long>, Pointer<Long>),
-    int Function(Pointer<Long>, Pointer<Long>)
-  >('nanosleep');
+  final open = libc
+      .lookupFunction<
+        Int32 Function(Pointer<Utf8>, Int32),
+        int Function(Pointer<Utf8>, int)
+      >('open');
+  final read = libc
+      .lookupFunction<
+        IntPtr Function(Int32, Pointer<Uint8>, IntPtr),
+        int Function(int, Pointer<Uint8>, int)
+      >('read');
+  final close = libc.lookupFunction<Int32 Function(Int32), int Function(int)>(
+    'close',
+  );
+  final nanosleep = libc
+      .lookupFunction<
+        Int32 Function(Pointer<Long>, Pointer<Long>),
+        int Function(Pointer<Long>, Pointer<Long>)
+      >('nanosleep');
 
   final devices = <int>[];
   try {
@@ -195,9 +281,10 @@ void _readKeyboard((SendPort, List<int>) bootstrap) {
 
   var target = encodedSpec[0];
   var groups = _decodeGroups(encodedSpec);
-  var watching = false;
+  var watchingEscape = false;
+  var escapeWasDown = false;
   var running = true;
-  final held = <int>{};
+  final transitions = HotkeyTransitionTracker();
   final buffer = calloc<Uint8>(_eventBytes * _batchEvents);
   final byteView = buffer.asTypedList(_eventBytes * _batchEvents);
   final nap = calloc<Long>(2);
@@ -208,6 +295,10 @@ void _readKeyboard((SendPort, List<int>) bootstrap) {
     if (message is List<int>) {
       if (message.length == 1 && message[0] == -1) {
         running = false;
+      } else if (message.length == 1 && message[0] == -2) {
+        watchingEscape = true;
+      } else if (message.length == 1 && message[0] == -3) {
+        watchingEscape = false;
       } else {
         target = message[0];
         groups = _decodeGroups(message);
@@ -218,7 +309,6 @@ void _readKeyboard((SendPort, List<int>) bootstrap) {
   toApp.send(fromApp.sendPort);
 
   while (running) {
-    var changed = false;
     for (final fd in devices) {
       final count = read(fd, buffer, _eventBytes * _batchEvents);
       if (count < _eventBytes) continue;
@@ -233,25 +323,34 @@ void _readKeyboard((SendPort, List<int>) bootstrap) {
         final code = reader.getUint16(offset + 18, Endian.host);
         final value = reader.getInt32(offset + 20, Endian.host);
         if (type != 1) continue; // EV_KEY
-        if (value == 0) {
-          held.remove(code);
-        } else {
-          held.add(code);
+        final hotkeyDown = transitions.update(
+          code: code,
+          value: value,
+          target: target,
+          modifierGroups: groups,
+        );
+        if (watchingEscape && code == 1 && (value == 0 || !escapeWasDown)) {
+          toApp.send([
+            2,
+            value == 0 ? 0 : 1,
+            1,
+            transitions.controlPressed ? 1 : 0,
+          ]);
         }
-        changed = true;
-      }
-    }
+        if (code == 1) escapeWasDown = value != 0;
 
-    if (changed) {
-      final down =
-          held.contains(target) &&
-          groups.every((group) => group.any(held.contains));
-      if (down != watching) {
-        watching = down;
-        toApp.send([down ? 1 : 0, target]);
+        if (hotkeyDown != null) {
+          toApp.send([
+            1,
+            hotkeyDown ? 1 : 0,
+            target,
+            transitions.controlPressed ? 1 : 0,
+          ]);
+        }
       }
     }
     nanosleep(nap, nap);
+    await Future<void>.delayed(Duration.zero);
   }
 
   for (final fd in devices) {

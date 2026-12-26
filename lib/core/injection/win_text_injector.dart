@@ -6,8 +6,16 @@ import 'package:ffi/ffi.dart';
 import 'text_injector_platform.dart';
 
 class WinTextInjector implements TextInjectorPlatform {
+  bool _hasTypingTarget = true;
+
   @override
-  void captureFocus() {}
+  bool get hasTypingTarget => _hasTypingTarget;
+
+  @override
+  void captureFocus() {
+    final title = _foregroundTitle();
+    _hasTypingTarget = title != null && !_isUnusableTarget(title);
+  }
 
   @override
   Future<bool> inject(String text) async {
@@ -15,39 +23,10 @@ class WinTextInjector implements TextInjectorPlatform {
 
     final user32 = DynamicLibrary.process();
 
-    final _GetForegroundWindow =
-        user32.lookupFunction<Int64 Function(), int Function()>(
-      'GetForegroundWindow',
-    );
-    final _GetWindowTextLengthA =
-        user32.lookupFunction<Int32 Function(Pointer<Void>), int Function(
-      Pointer<Void>,
-    )>('GetWindowTextLengthA');
-    final _GetWindowTextA = user32.lookupFunction<
-        Int32 Function(Pointer<Void>, Pointer<Utf8>, Int32),
-        int Function(Pointer<Void>, Pointer<Utf8>, int)>('GetWindowTextA');
-
     // Avoid typing into the desktop or back into Straight's own overlay.
-    final foreground = _GetForegroundWindow();
-    if (foreground == 0) return false;
-
-    final titleLength = _GetWindowTextLengthA(Pointer<Void>.fromAddress(foreground));
-    if (titleLength == 0) return false;
-    final title = calloc<Uint8>(titleLength + 1);
-    try {
-      _GetWindowTextA(
-        Pointer<Void>.fromAddress(foreground),
-        title.cast<Utf8>(),
-        titleLength + 1,
-      );
-      final targetTitle = title.cast<Utf8>().toDartString();
-      if (targetTitle.toLowerCase().contains('straight') ||
-          targetTitle == 'Program Manager') {
-        return false;
-      }
-    } finally {
-      calloc.free(title);
-    }
+    final targetTitle = _foregroundTitle();
+    if (targetTitle == null) return false;
+    if (_isUnusableTarget(targetTitle)) return false;
 
     // INPUT struct is 40 bytes on 64-bit Windows (type: 4 + union: 16 + padding).
     const inputSize = 40;
@@ -104,6 +83,43 @@ class WinTextInjector implements TextInjectorPlatform {
     calloc.free(ptr);
     return sent == count;
   }
+
+  /// Title of the foreground window, or null when there is none.
+  String? _foregroundTitle() {
+    final user32 = DynamicLibrary.process();
+    final getForeground = user32
+        .lookupFunction<Int64 Function(), int Function()>(
+          'GetForegroundWindow',
+        );
+    final foreground = getForeground();
+    if (foreground == 0) return null;
+
+    final getTitleLength = user32.lookupFunction<
+      Int32 Function(Pointer<Void>),
+      int Function(Pointer<Void>)
+    >('GetWindowTextLengthA');
+    final titleLength = getTitleLength(Pointer<Void>.fromAddress(foreground));
+    if (titleLength == 0) return null;
+
+    final getTitle = user32.lookupFunction<
+      Int32 Function(Pointer<Void>, Pointer<Utf8>, Int32),
+      int Function(Pointer<Void>, Pointer<Utf8>, int)
+    >('GetWindowTextA');
+    final title = calloc<Uint8>(titleLength + 1);
+    try {
+      getTitle(
+        Pointer<Void>.fromAddress(foreground),
+        title.cast<Utf8>(),
+        titleLength + 1,
+      );
+      return title.cast<Utf8>().toDartString();
+    } finally {
+      calloc.free(title);
+    }
+  }
+
+  static bool _isUnusableTarget(String title) =>
+      title.toLowerCase().contains('straight') || title == 'Program Manager';
 
   void _writeKeyboardInput(Pointer<Uint8> base, int offset, int vk, int flags) {
     // INPUT struct layout on 64-bit Windows:

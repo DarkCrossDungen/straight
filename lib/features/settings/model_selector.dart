@@ -18,7 +18,12 @@ class _ModelSelectorState extends State<ModelSelector> {
           _ModelOption(
             id: 'moonshine-small-streaming-en',
             title: 'Moonshine Small Streaming',
-            subtitle: 'English only, tuned for faster live dictation',
+            subtitle: 'English only, 425 MB, current default',
+          ),
+          _ModelOption(
+            id: 'moonshine-medium-streaming-en',
+            title: 'Moonshine Medium Streaming',
+            subtitle: 'English only, about 260 MB, test for accuracy',
           ),
         ]
       : const <_ModelOption>[
